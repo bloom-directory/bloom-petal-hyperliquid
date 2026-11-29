@@ -19,7 +19,7 @@ Write to `mainnet/exchange/<w>/<i>/update_leverage.json`:
 
 Write to `mainnet/exchange/<w>/<i>/order.json` (read `order.json` for full field rules):
 ```json
-{"action":{"type":"order","orders":[{"a":1,"b":true,"p":"3200","s":"0.5","r":false,"t":{"limit":{"tif":"Ioc"}},"c":"0x0000000000000000000000000000a001"}],"grouping":"na"}}
+{"action":{"type":"order","orders":[{"a":1,"b":true,"p":"3200","s":"0.00015","r":false,"t":{"limit":{"tif":"Alo"}},"c":"0x0000000000000000000000000000a001"}],"grouping":"na"}}
 ```
 - `a`: `asset_id` from `asset_contexts/<COIN>.json`.
 - `b`: `true` = buy/long, `false` = sell/short; `r`: reduce-only.
@@ -32,5 +32,3 @@ Write to `mainnet/exchange/<w>/<i>/order.json` (read `order.json` for full field
 
 - `cancel.json`, `cancel_by_cloid.json`, `usd_send.json`, `usd_class_transfer.json`, `withdraw.json` (Arbitrum USDC withdrawal; status in `withdrawals/<nonce>.json`).
 - Delegated sessions: `mainnet/agent_sessions/<w>/<i>/`.
-
-Architecture, build, and security documentation lives in `DEVELOPMENT.md`.

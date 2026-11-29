@@ -7,9 +7,12 @@ petal::route_file!(
             "description": "Write one JSON object to set perp leverage (1..=50) for an asset. Signed actions require Bloom owner approval.",
             "example": example(r#"{"action":{"type":"updateLeverage","asset":1,"isCross":true,"leverage":3}}"#),
             "fields": {
-                "asset": "required perp asset_id from <network>/asset_contexts/<COIN>.json",
-                "isCross": "required boolean: true for cross margin, false for isolated",
-                "leverage": "required integer 1..=50 (bounded by asset maxLeverage)"
+                "action": {
+                    "type": "required string: \"updateLeverage\"",
+                    "asset": "required perp asset_id from <network>/asset_contexts/<COIN>.json",
+                    "isCross": "required boolean: true for cross margin, false for isolated",
+                    "leverage": "required integer 1..=50 (bounded by asset maxLeverage)"
+                }
             }
         }))
     },

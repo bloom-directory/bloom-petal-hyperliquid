@@ -22,7 +22,14 @@ rejected, not treated as a retry. Owner-signed actions may return an approval-re
 retry the exact same body after completing the Bloom ceremony. Agent sessions
 are created through `agent_sessions/new.json` with a stable `id` and
 must be inspected through their `status.json`, `last_response.json`, and
-`last_error.json` files.
+`last_error.json` files. Session cleanup uses extensionless command leaves
+(`cancel_all`, `close_all`): do not append `.json`. There is no local `stop`
+leaf; stop a session by writing to the core
+`wallets/<w>/<index>/sessions/hyperliquid/<key-slot>/stop` path (which revokes
+approvals through Broker). A core stop leaves this Petal's `status.json` at
+`stopped: false`; `wallets/<w>/<index>/sessions/hyperliquid/<key-slot>/session.json`
+is authoritative, and `cancel_all`/`close_all` fall back to owner approval if
+the delegated key is stopped or expired.
 
 Route files own their parameter parsing, `/info` request bodies, response
 projection, read descriptions, write-action compatibility, and endpoint
