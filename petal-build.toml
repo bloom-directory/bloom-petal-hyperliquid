@@ -11,4 +11,4 @@ alias = "hl_route"
 [sdk]
 package = "bloom-petal-sdk"
 git = "https://github.com/bloom-directory/petal"
-rev = "2beed2ff344ce2b0c112e07096027e1ae0404007"
+rev = "b3c4129c1d3421bb977c77854d0398b09eeda8fc"

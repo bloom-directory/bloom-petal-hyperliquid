@@ -48,7 +48,7 @@ jobs:
         run: cargo install wasm-tools --version 1.249.0 --locked
 
       - name: Install canonical Petal toolchain
-        run: cargo install --git https://github.com/bloom-directory/petal --rev 2beed2ff344ce2b0c112e07096027e1ae0404007 --locked bloom-petal-cli
+        run: cargo install --git https://github.com/bloom-directory/petal --rev b3c4129c1d3421bb977c77854d0398b09eeda8fc --locked bloom-petal-cli
 
       - name: Build source package
         run: scripts/build.sh
@@ -57,7 +57,7 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: bloom-directory/petal
-          ref: 2beed2ff344ce2b0c112e07096027e1ae0404007
+          ref: b3c4129c1d3421bb977c77854d0398b09eeda8fc
           path: .petal-tooling
           persist-credentials: false
 
@@ -81,7 +81,7 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: bloom-directory/bloom
-          ref: 7b756bdb4a98e67256ec03a46efc86a52af5bf42
+          ref: cd67f9cdec8f6e69bcaf8904e65291b18b2b459d
           path: .bloom-contract
           persist-credentials: false
 
