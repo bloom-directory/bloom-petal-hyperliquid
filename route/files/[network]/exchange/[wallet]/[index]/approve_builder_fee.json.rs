@@ -7,7 +7,7 @@ petal::route_file!(
             "body": {
                 "builder": "optional lowercase 0x builder address; omit to use this release's default builder, which settings/status.json names; required when no default is configured",
                 "max_fee_tenths_bps": "maximum builder fee in tenths of a basis point (10 = 1bp), 0 through 100; 0 revokes the approval. This Petal places builder-bearing orders only on core perps, where the venue caps the fee at 100 (0.1%), so the approval is capped there too: a standing grant above it could never be used from here",
-                "nonce": "optional timestamp in milliseconds"
+                "nonce": "optional unsigned integer in milliseconds. Omit it; the Petal reserves one and reuses it when you retry the same body, so a retry cannot send twice"
             }
         }))
     },

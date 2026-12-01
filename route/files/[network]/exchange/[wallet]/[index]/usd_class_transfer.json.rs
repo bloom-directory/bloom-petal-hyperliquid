@@ -7,7 +7,7 @@ petal::route_file!(
             "body": {
                 "amount": "positive USDC decimal with at most 6 decimal places",
                 "to_perp": "true moves spot USDC into perp, false moves perp USDC into spot",
-                "nonce": "optional timestamp in milliseconds"
+                "nonce": "optional unsigned integer in milliseconds. Omit it; the Petal reserves one and reuses it when you retry the same body, so a retry cannot send twice"
             }
         }))
     },

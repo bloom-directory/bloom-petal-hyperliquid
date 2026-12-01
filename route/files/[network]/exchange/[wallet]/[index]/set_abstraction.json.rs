@@ -7,7 +7,7 @@ petal::route_file!(
             "body": {
                 "abstraction": "disabled (standard: spot and perp USDC are separate, usdSend and usdClassTransfer allowed), unifiedAccount (spot and perp USDC merged; the venue refuses usdSend and usdClassTransfer while active) or portfolioMargin",
                 "user": "optional 0x account address, which must be this wallet's own address: Hyperliquid changes the mode of the signing account only. Required until this wallet has signed through this Petal once; omit it after that",
-                "nonce": "optional timestamp in milliseconds"
+                "nonce": "optional unsigned integer in milliseconds. Omit it; the Petal reserves one and reuses it when you retry the same body, so a retry cannot send twice"
             }
         }))
     },

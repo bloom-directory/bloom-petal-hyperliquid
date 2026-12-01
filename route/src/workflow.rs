@@ -1035,7 +1035,7 @@ pub fn usd_send(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
     if completed {
         return ok_write();
     }
-    if let Err(e) = ensure_account_mode_allows(n, &w, "usdSend") {
+    if let Err(e) = preflight_account_mode(n, &w, pending_nonce_key.as_deref(), "usdSend") {
         return e;
     }
     let (action, payload) = match protocol::usd_send_payload(n, dest, &req.amount, nonce) {
@@ -1105,7 +1105,8 @@ pub fn usd_class_transfer(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Disp
     if completed {
         return ok_write();
     }
-    if let Err(e) = ensure_account_mode_allows(n, &w, "usdClassTransfer") {
+    if let Err(e) = preflight_account_mode(n, &w, pending_nonce_key.as_deref(), "usdClassTransfer")
+    {
         return e;
     }
     let (action, payload) =
@@ -1246,13 +1247,28 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
     // The record is keyed on the body alone, so the same body written again
     // after another mode change (disabled, unifiedAccount, disabled; or a
     // switch from another client) finds a completed record for a mode that
-    // is no longer in force. Answer from the record only when the venue
-    // shows the requested mode; otherwise the write is a new action and
-    // takes a fresh nonce. A mode switch is idempotent, so the fresh nonce
-    // cannot duplicate anything.
-    if completed {
+    // is no longer in force. And a nonce that was sent but whose response was
+    // lost has no completed record at all, so resending it would buy a venue
+    // refusal of the reused nonce on every retry, for a mode that may well be
+    // in force. The venue settles both: answer from the record only when it
+    // shows the requested mode, recording the completion a lost response did
+    // not; otherwise the write is a new action and takes a fresh nonce. A mode
+    // switch is idempotent, so the fresh nonce cannot duplicate anything.
+    let sent = match nonce_was_sent(pending_nonce_key.as_deref()) {
+        Ok(sent) => sent,
+        Err(e) => return e,
+    };
+    if completed || sent {
         match live_account_abstraction(n, &user_hex) {
-            Ok(live) if live == abstraction => return ok_write(),
+            Ok(live) if live == abstraction => {
+                if !completed
+                    && let Some(key) = pending_nonce_key.as_deref()
+                    && let Err(e) = save_pending(key, nonce, true)
+                {
+                    return e;
+                }
+                return ok_write();
+            }
             Ok(_) => {
                 if let Some(key) = pending_nonce_key.as_deref()
                     && let Err(e) = discard_pending(key)
@@ -1265,7 +1281,8 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
                         Err(e) => return e,
                     };
             }
-            Err(e) => return unverified_account_mode(e),
+            Err(e) if completed => return unverified_account_mode(e),
+            Err(e) => return unconfirmed_account_mode(e),
         }
     }
     let (action, payload) = match protocol::set_abstraction_payload(n, user, abstraction, nonce) {
@@ -1561,7 +1578,7 @@ pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dis
                         Err(e) => return e,
                     };
             }
-            Err(e) => return unverified_builder_fee_cap(e),
+            Err(e) => return unconfirmed_builder_fee_cap(e, &resolved_builder),
         }
     }
     // Not the guard for the window between a venue success and the approval
@@ -3539,6 +3556,18 @@ fn unverified_builder_fee_cap(e: DispatchResponse) -> DispatchResponse {
     ))
 }
 
+/// Says that an earlier approval on this nonce reached the venue and is not
+/// confirmed, so the cap may already have moved. The retry re-enters the same
+/// settlement against the live cap, so it stays safe; what this must not say
+/// is that nothing was submitted or that the cap is unchanged, which is what
+/// `unverified_builder_fee_cap` says of a first attempt.
+fn unconfirmed_builder_fee_cap(e: DispatchResponse, builder: &str) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "an earlier approve_builder_fee.json write on this nonce was sent to Hyperliquid and its outcome is unconfirmed; the builder's current cap could not be read, so it may or may not have changed. Nothing new was sent. Retry the same body, which settles against the live cap, or read users/<account>/max_builder_fee/{builder}.json: {cause}"
+    ))
+}
+
 /// Says that the order was not sent. It must not mention the approved cap
 /// being unchanged: an order preflight never changes one, and saying so sends
 /// an agent to re-approve when the order is what needs retrying.
@@ -3578,6 +3607,36 @@ fn unverified_account_mode(e: DispatchResponse) -> DispatchResponse {
     backend(format!(
         "could not check the account's mode with Hyperliquid, so nothing was sent; this is safe to retry: {cause}"
     ))
+}
+
+/// Says that an earlier mode change on this nonce reached the venue and is not
+/// confirmed, so the mode may already have moved. The retry re-enters the same
+/// settlement against the live mode, so it stays safe; what this must not say
+/// is that nothing was sent.
+fn unconfirmed_account_mode(e: DispatchResponse) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "an earlier set_abstraction.json write with this body was sent to Hyperliquid and its outcome is unconfirmed; the account's current mode could not be read, so it may or may not have changed. Nothing new was sent. Retry the same body, which settles against the live mode, or read users/<account>/abstraction.json: {cause}"
+    ))
+}
+
+/// The mode check for a transfer that may already be at the venue. Once the
+/// nonce carries a sent marker the body reached Hyperliquid and only the venue
+/// can say what became of it; the retry has to resend that same nonce, which
+/// the venue either settles or refuses as reused. A check that spoke first
+/// would be wrong either way: a failed read would say "nothing was sent", and
+/// a mode switched since the send would refuse a transfer that may already
+/// have moved the funds. So the check runs only before a first send.
+fn preflight_account_mode(
+    n: Network,
+    w: &str,
+    pending_nonce_key: Option<&str>,
+    action: &str,
+) -> Result<(), DispatchResponse> {
+    if nonce_was_sent(pending_nonce_key)? {
+        return Ok(());
+    }
+    ensure_account_mode_allows(n, w, action)
 }
 
 /// Refuse a transfer the venue would refuse for the account's mode before the
@@ -4158,6 +4217,30 @@ mod tests {
         assert!(message.contains("nothing was submitted"), "{message}");
         assert!(message.contains("safe to retry"), "{message}");
         // The cause survives, or the operator cannot tell what went wrong.
+        assert!(message.contains("status 503"), "{message}");
+    }
+
+    /// Once the nonce was sent, the same `/info` failure must not claim the
+    /// cap is unchanged or that nothing was submitted: the approval may be in
+    /// force, and the retry settles against the live cap.
+    #[test]
+    fn a_failed_cap_check_after_a_send_does_not_claim_nothing_was_submitted() {
+        use super::unconfirmed_builder_fee_cap;
+        let builder = "0x9bb7c5d75a745ebdbce3674dc3c1f0659af50c63";
+        let petal::DispatchResponse::Error { code, message } = unconfirmed_builder_fee_cap(
+            petal::error(-4, "Hyperliquid API status 503: upstream"),
+            builder,
+        ) else {
+            panic!("must stay an error");
+        };
+        assert_eq!(code, -4);
+        assert!(!message.contains("nothing was submitted"), "{message}");
+        assert!(!message.contains("unchanged"), "{message}");
+        assert!(message.contains("unconfirmed"), "{message}");
+        assert!(
+            message.contains(&format!("max_builder_fee/{builder}.json")),
+            "{message}"
+        );
         assert!(message.contains("status 503"), "{message}");
     }
 
@@ -5333,6 +5416,50 @@ mod tests {
                 "{mode}"
             );
         }
+    }
+
+    /// A transfer whose nonce carries a sent marker is at the venue, and the
+    /// retry must resend it rather than be told nothing was sent. The test
+    /// build has no HTTP host, so the check reaching `/info` here would fail
+    /// the call; a sent marker must make it return without asking.
+    #[test]
+    fn a_sent_transfer_skips_the_mode_check() {
+        let (n, w, leaf) = (Network::Testnet, "main", "send_asset.json");
+        let body =
+            br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120"}"#;
+        crate::host::test_reset();
+        remember_owner_address(w, "0x9bb7c5d75a745ebdbce3674dc3c1f0659af50c63");
+        assert!(cached_owner_address(w).is_some(), "the check would run");
+
+        let (nonce, key, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert!(!completed);
+        let key = key.expect("a reserved nonce is keyed");
+        save_pending(&key, nonce, false).unwrap();
+        assert!(nonce_was_sent(Some(&key)).unwrap());
+
+        preflight_account_mode(n, w, Some(&key), "usdSend")
+            .expect("a sent transfer is the venue's to settle");
+        // Nothing reserved yet means nothing sent, and no owner address means
+        // the check cannot run: both pass without a venue call.
+        crate::host::test_reset();
+        preflight_account_mode(n, w, None, "usdSend").unwrap();
+    }
+
+    /// The same `/info` failure, after a sent mode change, must not say that
+    /// nothing was sent: the mode may be in force, and the retry settles
+    /// against the live mode.
+    #[test]
+    fn a_failed_mode_check_after_a_send_does_not_claim_nothing_was_sent() {
+        let petal::DispatchResponse::Error { code, message } =
+            unconfirmed_account_mode(petal::error(-4, "Hyperliquid API status 503: upstream"))
+        else {
+            panic!("must stay an error");
+        };
+        assert_eq!(code, -4);
+        assert!(!message.contains("nothing was sent"), "{message}");
+        assert!(message.contains("unconfirmed"), "{message}");
+        assert!(message.contains("abstraction.json"), "{message}");
+        assert!(message.contains("status 503"), "{message}");
     }
 
     #[test]
