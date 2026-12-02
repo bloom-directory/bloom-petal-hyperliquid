@@ -270,6 +270,13 @@ credential; it is a build input only because this repository is public, and
 the cost is that a tagged release cannot be rebuilt byte for byte from source
 alone. With no default embedded, callers must supply `builder` explicitly.
 
+Rollout: the release workflow does not fail when the secret is absent. The
+pinned workflow exports it as the empty string and `scripts/build.sh` builds
+without a default builder, so a release tagged before the secret is set ships
+with none. To ship a default, set the `HYPERLIQUID_BUILDER_ADDRESS` repository
+secret to the builder's address, `0x` followed by 40 lowercase hex digits,
+before creating the tag; `scripts/build.sh` refuses any other form.
+
 There is deliberately no operator override. One existed and was removed: it
 only changed which builder a `builder`-omitting `approve_builder_fee.json`
 call named, which any caller can already choose explicitly, so it added no
