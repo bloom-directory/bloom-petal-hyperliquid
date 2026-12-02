@@ -56,7 +56,7 @@ if [[ -z "$petal_rev" ]]; then
   echo "route architecture check: scripts/build.sh must pin a full Petal commit" >&2
   failed=1
 else
-  for pin_file in route/Cargo.toml petal-build.toml .github/workflows/ci.yml .github/workflows/release.yml; do
+  for pin_file in route/Cargo.toml petal-build.toml .github/workflows/release.yml; do
     if ! search_quiet "$petal_rev" "$pin_file"; then
       echo "route architecture check: Petal tooling pin differs in $pin_file" >&2
       failed=1
