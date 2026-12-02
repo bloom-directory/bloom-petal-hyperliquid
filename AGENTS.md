@@ -21,9 +21,9 @@ and `withdraw.json` are owner-only, signed by the main wallet, and deliberately
 absent from the delegated agent session surface.
 `send_asset.json` is a deprecated alias for `usd_send.json`; it does not
 implement Hyperliquid's generalized `sendAsset` action. An order carrying a
-per-order `builder` fee is written to `builder_order.json` (owner-signed, or
-through the session route of the same name), which signs under
-`hyperliquid.builder_order`, the Petal's only fee-bearing operation class;
+per-order `builder` fee is written to `builder_order.json` (owner-signed),
+which signs under `hyperliquid.builder_order`, the Petal's only fee-bearing
+operation class;
 `order.json` refuses a builder. What is refused, and why the bound is what it
 is, is set out in README.md; the rules that decide whether
 a call succeeds are: a builder-bearing sell must be post-only (`Alo`); a
