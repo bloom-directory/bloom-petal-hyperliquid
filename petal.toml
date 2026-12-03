@@ -32,10 +32,10 @@ allowed_intents = ["hyperliquid.approve_agent", "hyperliquid.agent_action", "hyp
 
 [[key.derive]]
 route = "[network]/agent_sessions/[wallet]/[index]/new.json"
-# `hyperliquid.builder_order` is deliberately absent, and so is the session
-# builder-order route below. See `session_key_classes` in route/src/workflow.rs:
-# listing that route here denies every session that does not also request the
-# builder class, which is every plain session.
+# `hyperliquid.builder_order` is deliberately absent: builder fees are
+# owner-signed only, and there is no session builder-order route. See
+# `session_key_classes` in route/src/workflow.rs: a route listed here whose
+# class no key requests denies every derivation, which is every plain session.
 operation_classes = ["hyperliquid.agent_action"]
 allowed_routes = [
   "[network]/agent_sessions/[wallet]/[index]/[session]/cancel.json",

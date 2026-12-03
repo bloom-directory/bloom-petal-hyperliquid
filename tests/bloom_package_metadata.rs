@@ -14,10 +14,6 @@ const FEE_CLAIM_ASSET: &str = "usdc";
 /// names this const rather than the class string, so pinning the row means
 /// matching on the identifier.
 const CLASS_CONST: &str = "HYPERLIQUID_BUILDER_ORDER_CLASS";
-const SESSION_BUILDER_ORDER_ROUTE: (&str, &str) = (
-    "[network]/agent_sessions/[wallet]/[index]/[session]/builder_order.json",
-    "r000008",
-);
 const ACTION_CAPS: &[&str] = &["bloom:http", "bloom:sign", "bloom:store"];
 const SESSION_ACTION_ROUTES: &[&str] = &[
     "[network]/agent_sessions/[wallet]/[index]/[session]/cancel.json",
@@ -117,7 +113,7 @@ fn exact_built_package_scopes_delegated_and_direct_signing_metadata() {
         .get(DERIVATION_ROUTE)
         .expect("agent-session derivation route");
     // `agent_action` alone. The fee-bearing class is deliberately absent, and
-    // so is the session builder-order route from the scope asserted below.
+    // no session builder-order route exists to list in the scope below.
     //
     // Those two must stay absent together. The host takes a derived key's
     // route scope from `[[key.derive]]` wholesale and then denies the
@@ -141,10 +137,8 @@ fn exact_built_package_scopes_delegated_and_direct_signing_metadata() {
             "bloom:store",
         ]
     );
-    // The session builder-order route is NOT here, which is what keeps plain
-    // session creation working -- see the comment on the class list above.
-    // The route still ships, and still signs under its own fee-bearing
-    // intent; no session key is scoped to it.
+    // No session builder-order route is here, or anywhere: builder fees are
+    // owner-signed only -- see the comment on the class list above.
     let mut expected_scope = SESSION_ACTION_ROUTES
         .iter()
         .copied()
@@ -192,23 +186,15 @@ fn exact_built_package_scopes_delegated_and_direct_signing_metadata() {
         assert!(route.key_derive_operation_classes.is_empty(), "{pattern}");
     }
 
-    let builder_order = routes
-        .get(SESSION_BUILDER_ORDER_ROUTE.0)
-        .expect("session builder-order route");
+    // Builder fees are owner-signed only: no session route signs under the
+    // fee-bearing class, so none can be listed in the delegated key scope.
     assert!(
-        !derivation
-            .key_derive_allowed_routes
-            .contains(&builder_order.route_id),
-        "the session builder-order route is back in the delegated key scope, which denies every \
-         session created without a builder bound"
+        routes
+            .get("[network]/agent_sessions/[wallet]/[index]/[session]/builder_order.json")
+            .is_none(),
+        "a session builder-order route is back; listing it in the delegated key scope denies \
+         every plain session, and leaving it out ships a route no key can sign"
     );
-    assert_eq!(builder_order.route_id, SESSION_BUILDER_ORDER_ROUTE.1);
-    assert_eq!(
-        builder_order.install_metadata.sign_intent.as_deref(),
-        Some(BUILDER_ORDER_INTENT)
-    );
-    assert_eq!(required_caps(builder_order), ACTION_CAPS);
-    assert!(builder_order.key_derive_operation_classes.is_empty());
 
     let agent_action_routes = package
         .route_index

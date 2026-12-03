@@ -39,13 +39,12 @@ main wallet and is deliberately absent from the delegated agent session
 surface.
 
 **Builder fees are owner-signed only.** No delegated session key carries the
-fee-bearing class, and `agent_sessions/.../new.json` refuses a
-`builder_address`/`max_builder_fee_tenths_bps` bound rather than storing one it
-cannot honour. The session `builder_order.json` route ships and signs under the
-fee-bearing class, but refuses every call and no session key is scoped to it.
-Two things at the pinned
-Bloom and Broker revisions have to change before that reverses, and either one
-alone is enough to deny a session-signed builder order:
+fee-bearing class, there is no session builder-order route, and
+`agent_sessions/.../new.json` refuses a `builder_address`/
+`max_builder_fee_tenths_bps` bound rather than storing one it cannot honour.
+Two things at the pinned Bloom and Broker revisions have to change before a
+session route could exist, and either one alone is enough to deny a
+session-signed builder order:
 
 - A derived key receives its whole route set from `[[key.derive]]`, and the
   daemon denies the derivation outright if any route in that set shares no

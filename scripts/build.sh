@@ -15,6 +15,10 @@ PETAL_REV="2beed2ff344ce2b0c112e07096027e1ae0404007"
 # HYPERLIQUID_BUILDER_ADDRESS secret, so a release without a default builder
 # must build rather than fail here; settings.rs reads an empty value the same
 # way.
+#
+# Only the compile-time secret may set the default. A value inherited from the
+# caller's environment would otherwise embed silently as the release default.
+unset HYPERLIQUID_BUILDER_ADDRESS
 if [[ -n "${PETAL_COMPILE_TIME_SECRET:-}" ]]; then
   if [[ ! "$PETAL_COMPILE_TIME_SECRET" =~ ^0x[0-9a-f]{40}$ ]]; then
     echo "PETAL_COMPILE_TIME_SECRET must be a builder address: 0x followed by 40 lowercase hex digits" >&2

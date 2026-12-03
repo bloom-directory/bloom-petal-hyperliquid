@@ -36,7 +36,7 @@ impl petal::RouteIdentity for __PetalRouteIdentity {
     const PARAMS: &'static [(&'static str, usize)] = &[];
 }
 
-/// The admission guards on the four order routes are what keep every order in
+/// The admission guards on the three order routes are what keep every order in
 /// the fee class its route signs under, so each route's real `write` handler
 /// is driven here with the bodies it must refuse. Every refusal happens before
 /// any host call, so no host is needed.
@@ -53,11 +53,6 @@ mod order_route_admission {
     mod session_order {
         include!("../files/[network]/agent_sessions/[wallet]/[index]/[session]/order.json.rs");
     }
-    mod session_builder_order {
-        include!(
-            "../files/[network]/agent_sessions/[wallet]/[index]/[session]/builder_order.json.rs"
-        );
-    }
 
     type Write = fn(RawCtx, Vec<u8>) -> Result<(), RouteError>;
     const ORDINARY_ROUTES: [(&str, Write); 2] = [
@@ -70,16 +65,10 @@ mod order_route_admission {
             <session_order::Route as RawGuest>::write,
         ),
     ];
-    const BUILDER_ROUTES: [(&str, Write); 2] = [
-        (
-            "exchange builder_order.json",
-            <owner_builder_order::Route as RawGuest>::write,
-        ),
-        (
-            "session builder_order.json",
-            <session_builder_order::Route as RawGuest>::write,
-        ),
-    ];
+    const BUILDER_ROUTES: [(&str, Write); 1] = [(
+        "exchange builder_order.json",
+        <owner_builder_order::Route as RawGuest>::write,
+    )];
 
     fn ctx() -> RawCtx {
         RawCtx {
@@ -165,7 +154,7 @@ mod order_route_admission {
     /// A body that is both on the wrong route and missing `c` is told which
     /// route it belongs on, because routing is the first thing to fix: an
     /// agent told to add a client order id would add one and still be
-    /// refused. All four routes settle route fit before inspecting the body.
+    /// refused. All three routes settle route fit before inspecting the body.
     #[test]
     fn every_order_route_reports_the_wrong_route_before_a_missing_client_order_id() {
         for (route, write) in ORDINARY_ROUTES {
@@ -189,7 +178,7 @@ mod order_route_admission {
     /// Reconciling an uncertain submission finds the order by `c`, and the
     /// session routes' success evidence is keyed on it. A route that accepted
     /// an order without one would leave a submission that cannot be settled
-    /// either way, so all four refuse it.
+    /// either way, so all three refuse it.
     #[test]
     fn every_order_route_requires_a_client_order_id() {
         for (route, write, builder) in every_route() {
@@ -269,17 +258,12 @@ mod tests {
     /// immediate-or-cancel or a marketable good-till-cancelled and the venue
     /// answers with `filled.oid` rather than `resting.oid`. Guidance that
     /// demanded a resting status left an agent polling a filled order until
-    /// its timeout, so both routes must accept either and stop on rejection.
+    /// its timeout, so the route must accept either and stop on rejection.
     #[test]
     fn session_order_success_evidence_accepts_a_rest_or_an_immediate_fill() {
-        let sources = [
-            include_str!(
-                "../files/[network]/agent_sessions/[wallet]/[index]/[session]/order.json.rs"
-            ),
-            include_str!(
-                "../files/[network]/agent_sessions/[wallet]/[index]/[session]/builder_order.json.rs"
-            ),
-        ];
+        let sources = [include_str!(
+            "../files/[network]/agent_sessions/[wallet]/[index]/[session]/order.json.rs"
+        )];
         for source in sources {
             let predicate = source
                 .split("\"predicate\": \"")

@@ -24,20 +24,14 @@ implement Hyperliquid's generalized `sendAsset` action. An order carrying a
 per-order `builder` fee is written to `builder_order.json` (owner-signed),
 which signs under `hyperliquid.builder_order`, the Petal's only fee-bearing
 operation class;
-`order.json` refuses a builder. What is refused, and why the bound is what it
-is, is set out in README.md; the rules that decide whether
-a call succeeds are: a builder-bearing sell must be post-only (`Alo`); a
-builder-bearing trigger order is refused; and a builder-bearing leg is
-accepted only on core perps, the one case where the fee asset is known from
-the signed order alone, so spot pairs are refused whichever token quotes them
-and whichever side the leg takes, and so are HIP-3 perps and outcome markets.
-Builder fees are owner-signed only: no delegated session key carries the
-fee-bearing class, and `agent_sessions/[wallet]/[index]/new.json` refuses a
-`builder_address`/`max_builder_fee_tenths_bps` bound outright rather than
-storing one it cannot honour, so send builder-bearing orders to
-`exchange/[wallet]/[index]/builder_order.json`. The session
-`builder_order.json` route ships but refuses every call, and no session key is
-scoped to it; README.md records the two pinned-revision reasons.
+`order.json` refuses a builder. The rules: a builder-bearing sell must be
+post-only (`Alo`); a builder-bearing trigger order is refused; a
+builder-bearing leg is accepted only on core perps (spot, HIP-3 perps and
+outcome markets are refused), because only there is the fee asset known from
+the signed order alone. Builder fees are owner-signed only: no session route
+accepts a builder, and `agent_sessions/[wallet]/[index]/new.json` refuses a
+`builder_address`/`max_builder_fee_tenths_bps` bound. README.md records the
+two pinned-revision reasons.
 
 `withdraw.json` submits Hyperliquid's `withdraw3` action: it debits the gross
 amount from the account's withdrawable USDC and

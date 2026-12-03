@@ -1904,22 +1904,6 @@ fn builder_order_advisory(builder: &str, fee_tenths_bps: u32, fee_micros: u64) -
     .into_bytes()
 }
 
-/// What the owner *would* see when approving a session created with a builder
-/// bound: the one builder its orders may pay, and the most they may pay it.
-///
-/// Not displayed at the pinned Bloom and Broker revisions — see
-/// `settings::EMBEDDED_DEFAULT_BUILDER_ADDRESS` for the chain that drops it.
-/// Note also that the refusal this text promises is a check against
-/// `session.json`, a store record, and neither the bound address nor the cap
-/// enters the Signer-enforced key scope.
-fn session_builder_bound_advisory(builder: &str, cap_tenths_bps: u32) -> Vec<u8> {
-    format!(
-        "This session may submit builder-fee orders only to builder {builder}, at most {} ({cap_tenths_bps} tenths of a basis point) of each fill's notional; an order naming another builder or a higher fee is refused before signing.",
-        protocol::builder_fee_max_rate_string(cap_tenths_bps)
-    )
-    .into_bytes()
-}
-
 fn withdraw_advisory(amount_micros: u64, destination: Address) -> Vec<u8> {
     let net = amount_micros.saturating_sub(WITHDRAWAL_FEE_MICROS);
     [
@@ -2260,8 +2244,6 @@ pub struct Session {
     pub max_notional_usd: Option<String>,
     pub max_leverage: Option<u32>,
     pub assets: Vec<String>,
-    pub builder_address: Option<String>,
-    pub max_builder_fee_tenths_bps: Option<u32>,
     pub stopped: bool,
     pub last_response: Option<Value>,
     pub last_error: Option<String>,
@@ -2319,32 +2301,21 @@ fn request_session_key(
 ///   (`bloom-petals/src/package.rs`).
 ///
 /// Together those make a route whose class only *some* keys request
-/// unrepresentable: listing the session builder-order route in
-/// `[[key.derive]]` denies every session key that did not also request the
-/// builder class — that is, every plain session. Requesting the class for all
-/// sessions would restore creation at the cost of the control, since every
-/// session key would then be granted the fee-bearing class and only
-/// `session.json`, a Machine-owned record, would bound the builder.
+/// unrepresentable: a session builder-order route listed in `[[key.derive]]`
+/// denies every session key that did not also request the builder class —
+/// that is, every plain session. Requesting the class for all sessions would
+/// restore creation at the cost of the control, since every session key would
+/// then be granted the fee-bearing class and only `session.json`, a
+/// Machine-owned record, would bound the builder.
 ///
-/// So the route stays out of the manifest scope and the class stays out of
-/// here. Re-enabling is a two-line manifest change once Bloom narrows a
-/// key's grants instead of refusing the derivation — and it needs the
-/// reusable key-scope approval to carry value limits as well, or Broker
-/// denies the fee claim with `VALUE_ASSET_NOT_ALLOWED` whatever the key
-/// scope says.
+/// So there is no session builder-order route and the class stays out of
+/// here. Adding one later needs the route file, its manifest entry and the
+/// class here, once Bloom narrows a key's grants instead of refusing the
+/// derivation — and it needs the reusable key-scope approval to carry value
+/// limits as well, or Broker denies the fee claim with
+/// `VALUE_ASSET_NOT_ALLOWED` whatever the key scope says.
 fn session_key_classes() -> Vec<String> {
     vec!["hyperliquid.agent_action".to_owned()]
-}
-
-/// The class a session-signed action is authorized under. A builder-bearing
-/// order declares a fee, so it signs under `BUILDER_ORDER_INTENT` rather than
-/// the fee-free `hyperliquid.agent_action` every other session action uses.
-fn session_operation_class(action: &ExchangeAction) -> &'static str {
-    if action.carries_builder() {
-        protocol::BUILDER_ORDER_INTENT
-    } else {
-        "hyperliquid.agent_action"
-    }
 }
 
 fn session_key_slot(n: Network, session_id: &str) -> String {
@@ -2409,39 +2380,17 @@ fn session_preflight(req: &NewSession) -> Result<String, String> {
     {
         return Err("max_leverage must be 1..=50".into());
     }
-    match (&req.builder_address, req.max_builder_fee_tenths_bps) {
-        (Some(address), Some(fee)) => {
-            protocol::parse_address(address)?;
-            if address != &address.to_ascii_lowercase() {
-                return Err("builder_address must be lowercase".into());
-            }
-            // Delegated sessions never submit spot orders (session_policy
-            // rejects spot asset ids unconditionally), so the session-level
-            // bound is capped at the perp venue ceiling.
-            if fee == 0 || fee > protocol::MAX_PERP_BUILDER_FEE_TENTHS_BPS {
-                return Err(format!(
-                    "max_builder_fee_tenths_bps must be 1..={}",
-                    protocol::MAX_PERP_BUILDER_FEE_TENTHS_BPS
-                ));
-            }
-            // Refused last, so a malformed bound still reports its own fault
-            // rather than this. Nothing downstream can honour the bound at
-            // the pinned Bloom -- see `session_key_classes` -- so accepting it
-            // would store a bound that confers nothing and hand back a session
-            // whose every builder order is refused later and less clearly.
-            return Err(
-                "session-signed builder fees are not available at the pinned Bloom contract; \
-                 submit builder-bearing orders through the owner-signed \
-                 exchange/[wallet]/[index]/builder_order.json route"
-                    .into(),
-            );
-        }
-        (None, None) => {}
-        _ => {
-            return Err(
-                "builder_address and max_builder_fee_tenths_bps must be set together".into(),
-            );
-        }
+    // Builder fees are owner-signed only; `session_key_classes` has the two
+    // Bloom reasons no session key can carry the fee-bearing class. A bound
+    // is refused rather than stored, since nothing could honour it.
+    if req.builder_address.is_some() || req.max_builder_fee_tenths_bps.is_some() {
+        return Err(
+            "session-signed builder fees are not available: no session key carries the \
+             fee-bearing class, so a builder bound cannot be honoured; submit \
+             builder-bearing orders through the owner-signed \
+             exchange/[wallet]/[index]/builder_order.json route"
+                .into(),
+        );
     }
     valid_session_id(&req.id)?;
     let agent_name = req
@@ -3021,7 +2970,7 @@ fn session_submit(
             ctx,
             w,
             &signing_payload,
-            session_operation_class(&action),
+            "hyperliquid.agent_action",
             None,
             key_ref_jcs,
             None,
@@ -3515,35 +3464,20 @@ fn session_policy(s: &Session, a: &ExchangeAction) -> Result<(), String> {
             return Err("asset is outside the session allow-list".into());
         }
     }
-    // A per-order builder fee routes venue fee revenue to a third-party address
-    // the agent chooses, so it is bounded like notional, leverage, and assets
-    // are: an agent may only ever use the single builder and fee ceiling the
-    // owner approved when the session was created.
+    // Builder fees are owner-signed only. The session order route refuses a
+    // builder before it gets here; this is the policy saying the same, so no
+    // session action can sign under the fee-bearing class whichever route
+    // carried it. `session_key_classes` has the two Bloom reasons.
     if let ExchangeAction::Order {
-        builder: Some(builder),
-        ..
+        builder: Some(_), ..
     } = a
     {
-        match (&s.builder_address, s.max_builder_fee_tenths_bps) {
-            (Some(allowed), Some(cap))
-                if *allowed == builder.address && builder.fee_tenths_bps <= cap => {}
-            // No bound at all, which is every session at the pinned Bloom:
-            // `new.json` refuses one, because no session key carries the
-            // fee-bearing class. Saying the fee is outside the approved bound
-            // would read as something a bound could fix, and none can be set.
-            // `session_key_classes` has the two Bloom reasons.
-            (None, None) => {
-                return Err(
-                    "session-signed builder fees are not available at the pinned Bloom \
-                            contract; submit builder-bearing orders through the owner-signed \
-                            exchange/[wallet]/[index]/builder_order.json route"
-                        .into(),
-                );
-            }
-            _ => {
-                return Err("builder fee is outside the session's approved builder bound".into());
-            }
-        }
+        return Err(
+            "session-signed builder fees are not available: no session key carries the \
+             fee-bearing class; submit builder-bearing orders through the owner-signed \
+             exchange/[wallet]/[index]/builder_order.json route"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -3921,8 +3855,6 @@ pub fn create_session(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatch
         max_notional_usd: req.max_notional_usd,
         max_leverage: req.max_leverage,
         assets: session_assets,
-        builder_address: req.builder_address,
-        max_builder_fee_tenths_bps: req.max_builder_fee_tenths_bps,
         stopped: false,
         last_response: None,
         last_error: None,
@@ -3972,11 +3904,6 @@ pub fn create_session(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatch
     {
         return e;
     };
-    let builder_bound_advisory =
-        match (&session.builder_address, session.max_builder_fee_tenths_bps) {
-            (Some(builder), Some(cap)) => Some(session_builder_bound_advisory(builder, cap)),
-            _ => None,
-        };
     let sig = match sign_payload(
         ctx,
         &w,
@@ -3984,7 +3911,7 @@ pub fn create_session(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatch
         "hyperliquid.approve_agent",
         approval_hint,
         None,
-        builder_bound_advisory,
+        None,
         ClaimEffects::none(),
     ) {
         Ok(SignOutcome::Signature(raw)) => {
@@ -4490,12 +4417,12 @@ mod tests {
         );
     }
 
-    /// No session key is scoped to the fee-bearing class, and the session
-    /// builder-order route is absent from the manifest's delegated key scope.
-    /// Those two go together: a route listed there whose signing intent no
-    /// key requests denies the derivation outright, so listing the route
-    /// while leaving the class out of *some* keys breaks plain session
-    /// creation. `session_key_classes` has the full reasoning.
+    /// No session key is scoped to the fee-bearing class, and no session
+    /// builder-order route is in the manifest's delegated key scope. Those two
+    /// go together: a route listed there whose signing intent no key requests
+    /// denies the derivation outright, so listing such a route while leaving
+    /// the class out of *some* keys breaks plain session creation.
+    /// `session_key_classes` has the full reasoning.
     #[test]
     fn no_session_key_is_scoped_to_the_fee_bearing_class() {
         assert_eq!(session_key_classes(), ["hyperliquid.agent_action"]);
@@ -4524,37 +4451,9 @@ mod tests {
             .unwrap();
         assert!(
             !allowed.contains("[session]/builder_order.json"),
-            "the session builder-order route is back in the delegated key scope, which denies \
-             every session created without a builder bound"
+            "a session builder-order route is in the delegated key scope; none exists, and \
+             listing one denies every plain session"
         );
-    }
-
-    #[test]
-    fn session_actions_sign_under_the_builder_order_class_only_with_a_builder() {
-        let plain: ExchangeAction = serde_json::from_value(json!({
-            "type": "order",
-            "orders": [{"a": 0, "b": true, "p": "1", "s": "1", "r": false, "t": {"limit": {"tif": "Gtc"}}}],
-            "grouping": "na"
-        }))
-        .unwrap();
-        assert_eq!(session_operation_class(&plain), "hyperliquid.agent_action");
-        let with_builder: ExchangeAction = serde_json::from_value(json!({
-            "type": "order",
-            "orders": [{"a": 0, "b": true, "p": "1", "s": "1", "r": false, "t": {"limit": {"tif": "Gtc"}}}],
-            "grouping": "na",
-            "builder": {"b": "0x0000000000000000000000000000000000000001", "f": 10}
-        }))
-        .unwrap();
-        assert_eq!(
-            session_operation_class(&with_builder),
-            protocol::BUILDER_ORDER_INTENT
-        );
-        let cancel: ExchangeAction = serde_json::from_value(json!({
-            "type": "cancel",
-            "cancels": [{"a": 0, "o": 1}]
-        }))
-        .unwrap();
-        assert_eq!(session_operation_class(&cancel), "hyperliquid.agent_action");
     }
 
     fn bounded_session() -> Session {
@@ -4572,8 +4471,6 @@ mod tests {
             max_notional_usd: None,
             max_leverage: Some(3),
             assets: vec!["0".into()],
-            builder_address: None,
-            max_builder_fee_tenths_bps: None,
             stopped: false,
             last_response: None,
             last_error: None,
@@ -5150,11 +5047,6 @@ mod tests {
         assert!(order.contains(builder));
         assert!(order.contains("0.01%"));
         assert!(order.contains("0.0101 USDC"));
-
-        let bound = String::from_utf8(session_builder_bound_advisory(builder, 25)).unwrap();
-        assert!(bound.contains(builder));
-        assert!(bound.contains("0.025%"));
-        assert!(bound.contains("25 tenths of a basis point"));
     }
 
     #[test]
@@ -5797,50 +5689,18 @@ mod tests {
     }
 
     #[test]
-    fn session_policy_enforces_the_session_builder_bound() {
-        let mut session = bounded_session();
+    fn session_policy_refuses_any_builder_fee() {
+        // Builder fees are owner-signed only: a session order carrying one is
+        // refused whatever the builder or fee, and told where to send it.
+        let session = bounded_session();
         let order = order_action_with_builder("0x0000000000000000000000000000000000000001", 10);
-
-        // No builder bound configured, which is every session at the pinned
-        // Bloom since `new.json` refuses one: rejected, and told why rather
-        // than that the fee is outside a bound it could never have set.
-        let unavailable = session_policy(&session, &order).unwrap_err();
+        let refused = session_policy(&session, &order).unwrap_err();
         assert!(
-            unavailable.contains("not available at the pinned Bloom contract")
-                && unavailable.contains("builder_order.json"),
-            "{unavailable}"
+            refused.contains("not available") && refused.contains("builder_order.json"),
+            "{refused}"
         );
 
-        // A mismatched bound still gets the bound message, so re-enabling the
-        // path does not need this rewritten.
-        session.builder_address = Some("0x0000000000000000000000000000000000000009".into());
-        session.max_builder_fee_tenths_bps = Some(10);
-        assert_eq!(
-            session_policy(&session, &order),
-            Err("builder fee is outside the session's approved builder bound".into())
-        );
-
-        session.builder_address = Some("0x0000000000000000000000000000000000000001".into());
-        session.max_builder_fee_tenths_bps = Some(10);
-        // matching address, fee at the session cap: accepted
-        assert_eq!(session_policy(&session, &order), Ok(()));
-
-        // fee above the session's cap (but within the venue cap): rejected
-        let over_cap = order_action_with_builder("0x0000000000000000000000000000000000000001", 11);
-        assert_eq!(
-            session_policy(&session, &over_cap),
-            Err("builder fee is outside the session's approved builder bound".into())
-        );
-
-        // a different builder address: rejected even though the fee is in range
-        let other_builder =
-            order_action_with_builder("0x0000000000000000000000000000000000000002", 5);
-        assert_eq!(
-            session_policy(&session, &other_builder),
-            Err("builder fee is outside the session's approved builder bound".into())
-        );
-
-        // an order without a builder is unaffected by the bound
+        // An order without a builder is unaffected.
         let plain_order: ExchangeAction = serde_json::from_value(json!({
             "type": "order",
             "orders": [{
@@ -5854,7 +5714,7 @@ mod tests {
     }
 
     #[test]
-    fn session_preflight_enforces_builder_bound_pairing_case_and_cap() {
+    fn session_preflight_refuses_a_builder_bound() {
         fn request(
             builder_address: Option<&str>,
             max_builder_fee_tenths_bps: Option<u32>,
@@ -5872,63 +5732,22 @@ mod tests {
             }
         }
 
-        // neither field set: fine, no builder bound
+        // No bound: fine.
         assert!(session_preflight(&request(None, None)).is_ok());
 
-        // set together and well formed, but refused: no session key carries
-        // the fee-bearing class at the pinned Bloom, so the bound cannot be
-        // honoured. The message names the owner-signed route instead.
-        let refused = session_preflight(&request(
-            Some("0x0000000000000000000000000000000000000001"),
-            Some(100),
-        ))
-        .unwrap_err();
-        assert!(
-            refused.contains("not available at the pinned Bloom contract")
-                && refused.contains("builder_order.json"),
-            "{refused}"
-        );
-
-        // only one of the pair set: rejected
-        assert_eq!(
-            session_preflight(&request(
-                Some("0x0000000000000000000000000000000000000001"),
-                None
-            )),
-            Err("builder_address and max_builder_fee_tenths_bps must be set together".into())
-        );
-        assert_eq!(
-            session_preflight(&request(None, Some(10))),
-            Err("builder_address and max_builder_fee_tenths_bps must be set together".into())
-        );
-
-        // uppercase address: rejected (the "0x" prefix must stay intact)
-        let checksummed = format!(
-            "0x{}",
-            "000000000000000000000000000000000000000a".to_ascii_uppercase()
-        );
-        assert_eq!(
-            session_preflight(&request(Some(checksummed.as_str()), Some(10))),
-            Err("builder_address must be lowercase".into())
-        );
-
-        // above the perp venue cap (sessions never submit spot orders): rejected
-        assert_eq!(
-            session_preflight(&request(
-                Some("0x0000000000000000000000000000000000000001"),
-                Some(101)
-            )),
-            Err("max_builder_fee_tenths_bps must be 1..=100".into())
-        );
-
-        // zero: rejected
-        assert_eq!(
-            session_preflight(&request(
-                Some("0x0000000000000000000000000000000000000001"),
-                Some(0)
-            )),
-            Err("max_builder_fee_tenths_bps must be 1..=100".into())
-        );
+        // Any bound, whole or half: refused, naming the owner-signed route,
+        // since no session key carries the fee-bearing class.
+        for (address, cap) in [
+            (Some("0x0000000000000000000000000000000000000001"), Some(10)),
+            (Some("0x0000000000000000000000000000000000000001"), None),
+            (None, Some(10)),
+        ] {
+            let refused = session_preflight(&request(address, cap)).unwrap_err();
+            assert!(
+                refused.contains("not available") && refused.contains("builder_order.json"),
+                "{address:?} {cap:?}: {refused}"
+            );
+        }
     }
 
     #[test]

@@ -469,7 +469,7 @@ pub fn shares_cloid(orders: &[OrderWire]) -> bool {
 /// cannot be reconciled at all, and two orders sharing one are ambiguous, so
 /// both are refused before anything is signed or sent.
 ///
-/// Shared by all four order routes so the rule cannot drift between them.
+/// Shared by all three order routes so the rule cannot drift between them.
 pub fn validate_order_cloids(orders: &[OrderWire]) -> Result<(), String> {
     if orders.iter().any(|order| order.cloid.is_none()) {
         return Err(
