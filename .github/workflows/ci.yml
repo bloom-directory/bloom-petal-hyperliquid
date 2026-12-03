@@ -59,9 +59,6 @@ jobs:
           echo "tooling_ref=$tooling_ref" >> "$GITHUB_OUTPUT"
           echo "route_count=$route_count" >> "$GITHUB_OUTPUT"
 
-      - name: Install canonical Petal toolchain
-        run: cargo install --git https://github.com/bloom-directory/petal --rev ${{ steps.release_pins.outputs.tooling_ref }} --locked bloom-petal-cli
-
       - name: Build source package
         run: scripts/build.sh
 
