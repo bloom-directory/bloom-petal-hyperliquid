@@ -7,7 +7,7 @@ petal::route_file!(
             "body": {
                 "destination": "non-zero 0x-prefixed destination address on Arbitrum",
                 "amount": "positive USDC decimal with at most 6 decimal places that exceeds the venue withdrawal fee",
-                "nonce": "optional timestamp in milliseconds; retries of the same body reuse the recorded operation"
+                "nonce": "optional unsigned integer in milliseconds. Omit it; the Petal reserves one and reuses it when you retry the same body, so a retry cannot send twice"
             },
             "records": "withdrawals/ lists every recorded withdrawal; withdrawals/<nonce>.json is the durable operation record (action, nonce, status approval_pending/submitted/accepted/rejected, venue response). status accepted means venue acceptance, never settlement proof"
         }))

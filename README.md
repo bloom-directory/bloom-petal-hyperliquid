@@ -97,7 +97,9 @@ restores standard mode, which those routes and a builder's own account need.
 Once this Petal knows the account's address — it is recovered from the first
 owner signature made through it, since Bloom hands the route only the wallet
 name and account number — `usd_send.json` and `usd_class_transfer.json` read
-the mode first and refuse in unified account mode before staging a ceremony;
+the mode first and refuse in unified account mode before staging a ceremony,
+and refuse too, saying nothing was sent, when the mode cannot be read (`/info`
+and `/exchange` share a host, so a ceremony would most likely be wasted);
 the same recovered address lets `builder_order.json` refuse an unapproved
 builder, and `set_abstraction.json` a wrong `user`, before the ceremony rather
 than after it. A wallet that has never signed through this Petal gets the

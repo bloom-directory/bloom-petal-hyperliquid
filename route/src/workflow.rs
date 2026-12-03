@@ -482,9 +482,10 @@ fn last_response_key(n: Network, w: &str) -> String {
     ])
 }
 
-/// Created before the first send and never rewritten or removed. The nonce
-/// record is rewritten whole by concurrent approval writes, so its own
-/// `submitted` field can be reset by a stale writer; this marker cannot.
+/// Created before the first send and never rewritten; it goes only with its
+/// record, through `discard_pending`. The nonce record is rewritten whole by
+/// concurrent approval writes, so its own `submitted` field can be reset by a
+/// stale writer; this marker cannot.
 fn sent_marker_key(key: &str) -> String {
     format!("{}.sent.json", key.trim_end_matches(".json"))
 }
@@ -548,19 +549,63 @@ fn discard_pending(key: &str) -> Result<(), DispatchResponse> {
     Ok(())
 }
 
-/// Forget a reservation refused before any ceremony, when nothing was sent.
+/// Forget a reservation refused on its first attempt, before any ceremony.
 ///
 /// The reservation is a millisecond timestamp. The refusals that come here
 /// are ones the owner must act on first — switch the account's mode, approve
 /// the builder — perhaps hours or days later; a retry of the same body would
 /// then stage a ceremony for a nonce the venue no longer accepts, and the
 /// send would mark that dead nonce sent, after which every retry resends it.
-/// Once the nonce carries a sent marker this does nothing.
-fn release_unsent(key: Option<&str>) -> Result<(), DispatchResponse> {
-    match key {
-        Some(key) if !nonce_was_sent(Some(key))? => discard_pending(key),
-        _ => Ok(()),
+/// The reservation's entry in the wallet's nonce index goes with it, so a
+/// corrected body may reuse an explicit nonce that was never sent.
+///
+/// Nothing is released once a ceremony has been staged for the record (it
+/// then carries an action id: the owner's tap is in flight, and the
+/// approval's own expiry bounds how stale the timestamp can get) or once the
+/// nonce carries a sent marker.
+fn release_unsent(n: Network, w: &str, key: Option<&str>) -> Result<(), DispatchResponse> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    if nonce_was_sent(Some(key))? {
+        return Ok(());
     }
+    let Some(record) = load_json::<PendingNonce>(key.to_owned())? else {
+        return Ok(());
+    };
+    if record.action_id.is_some() {
+        return Ok(());
+    }
+    discard_pending(key)?;
+    let index_entry = format!("{}/{}.json", nonce_index_prefix(n, w), record.nonce);
+    match crate::host::store_del(&index_entry) {
+        Ok(()) | Err(SdkError::Host(HostStatus::NotFound)) => Ok(()),
+        Err(e) => Err(backend(e.message())),
+    }
+}
+
+/// A refusal before any ceremony: release what the first attempt reserved,
+/// then answer with the refusal. A store failure while releasing is the
+/// answer instead, since the refusal's "nothing was sent" would then hide a
+/// reservation that is still held.
+fn refused_before_ceremony(
+    n: Network,
+    w: &str,
+    key: Option<&str>,
+    refusal: DispatchResponse,
+) -> DispatchResponse {
+    match release_unsent(n, w, key) {
+        Ok(()) => refusal,
+        Err(e) => e,
+    }
+}
+
+/// An explicit nonce the venue has consumed cannot be signed again, and the
+/// body names it, so the retry cannot quietly go out under another.
+fn contradicted_explicit_nonce(nonce: u64, effect: &str) -> DispatchResponse {
+    invalid(format!(
+        "nonce {nonce} was already sent for this body, and Hyperliquid shows the {effect} it asked for is not in force; a retry is a new action and needs a fresh nonce, so omit nonce or choose another"
+    ))
 }
 
 struct OwnerApproval<'a> {
@@ -718,10 +763,7 @@ pub fn owner_action_write(
         && let Some(owner_address) = cached_owner_address(&w)
         && let Err(e) = ensure_builder_fee_is_approved(n, &owner_address, &req.action)
     {
-        if let Err(release) = release_unsent(pending_nonce_key.as_deref()) {
-            return release;
-        }
-        return e;
+        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
     }
     let sig = match owner_sign_or_approval(
         ctx,
@@ -809,16 +851,7 @@ fn owner_nonce(
             .map_err(invalid);
     }
     let marker = hex::encode(sha3::Keccak256::digest(body));
-    let nonce_prefix = state_key(&[
-        "exchange",
-        "nonces",
-        if matches!(n, Network::Mainnet) {
-            "mainnet"
-        } else {
-            "testnet"
-        },
-        w,
-    ]);
+    let nonce_prefix = nonce_index_prefix(n, w);
     let nonce = match explicit {
         Some(nonce) => {
             reserve_explicit_nonce(&nonce_prefix, nonce, &marker)?;
@@ -936,6 +969,21 @@ fn clear_cleanup_replay(key: Option<&str>) -> Result<(), DispatchResponse> {
         Err(e) => Err(backend(e.message())),
     }
 }
+/// Where this wallet's used nonces are recorded, one entry per nonce holding
+/// the digest of the body it was reserved for.
+fn nonce_index_prefix(n: Network, w: &str) -> String {
+    state_key(&[
+        "exchange",
+        "nonces",
+        if matches!(n, Network::Mainnet) {
+            "mainnet"
+        } else {
+            "testnet"
+        },
+        w,
+    ])
+}
+
 /// Reserve a nonce the caller chose. The same body may take it again, which
 /// is a retry; a nonce this Petal already used for a different action is
 /// refused, since Hyperliquid accepts a nonce once and the send could only
@@ -1078,10 +1126,7 @@ pub fn usd_send(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
         return ok_write();
     }
     if let Err(e) = preflight_account_mode(n, &w, pending_nonce_key.as_deref(), "usdSend") {
-        if let Err(release) = release_unsent(pending_nonce_key.as_deref()) {
-            return release;
-        }
-        return e;
+        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
     }
     let (action, payload) = match protocol::usd_send_payload(n, dest, &req.amount, nonce) {
         Ok(x) => x,
@@ -1152,10 +1197,7 @@ pub fn usd_class_transfer(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Disp
     }
     if let Err(e) = preflight_account_mode(n, &w, pending_nonce_key.as_deref(), "usdClassTransfer")
     {
-        if let Err(release) = release_unsent(pending_nonce_key.as_deref()) {
-            return release;
-        }
-        return e;
+        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
     }
     let (action, payload) =
         match protocol::usd_class_transfer_payload(n, &req.amount, req.to_perp, nonce) {
@@ -1322,6 +1364,9 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
                     && let Err(e) = discard_pending(key)
                 {
                     return e;
+                }
+                if req.nonce.is_some() {
+                    return contradicted_explicit_nonce(nonce, "mode");
                 }
                 (nonce, pending_nonce_key, _) =
                     match owner_nonce(n, &w, "set_abstraction.json", body, None) {
@@ -1619,6 +1664,9 @@ pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dis
             Ok(_) => {
                 if let Err(e) = discard_pending(&key) {
                     return e;
+                }
+                if req.nonce.is_some() {
+                    return contradicted_explicit_nonce(nonce, "cap");
                 }
                 (nonce, pending_nonce_key, _) =
                     match owner_nonce(n, &w, "approve_builder_fee.json", &identity, None) {
@@ -5440,10 +5488,11 @@ mod tests {
         assert!(message.contains("different action"), "{message}");
     }
 
-    /// A refusal before the ceremony (mode, unapproved builder) leaves
-    /// nothing at the venue, so the reservation is released: the eventual
-    /// retry, perhaps days later, takes a fresh timestamp instead of a stale
-    /// one the venue rejects. Once sent, the reservation is kept.
+    /// A refusal before the ceremony (mode, unapproved builder) on a first
+    /// attempt leaves nothing at the venue, so the reservation is released:
+    /// the eventual retry, perhaps days later, takes a fresh timestamp
+    /// instead of a stale one the venue rejects. A record with a staged
+    /// ceremony, or a sent nonce, is kept.
     #[test]
     fn a_refusal_before_the_ceremony_releases_the_nonce() {
         let (n, w, leaf) = (Network::Testnet, "main", "send_asset.json");
@@ -5451,21 +5500,78 @@ mod tests {
             br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120"}"#;
         crate::host::test_reset();
 
-        let (first, key, _) = owner_nonce(n, w, leaf, body, None).unwrap();
+        let (_, key, _) = owner_nonce(n, w, leaf, body, None).unwrap();
         let key = key.expect("a reserved nonce is keyed");
-        release_unsent(Some(&key)).unwrap();
-        let (fresh, key, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
-        assert!(!completed);
-        assert_ne!(fresh, first, "the refused reservation is gone");
+        release_unsent(n, w, Some(&key)).unwrap();
+        assert!(
+            load_json::<PendingNonce>(key.clone()).unwrap().is_none(),
+            "the refused reservation is gone"
+        );
+        let (nonce, key, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert!(!completed, "a fresh reservation has nothing to resume");
+        let key = key.expect("a reserved nonce is keyed");
 
-        let key = key.expect("a reserved nonce is keyed");
-        save_pending(&key, fresh, false).unwrap();
-        release_unsent(Some(&key)).unwrap();
+        // A staged ceremony is the owner's tap in flight: kept.
+        save_json(
+            key.clone(),
+            &PendingNonce {
+                nonce,
+                expires_ms: crate::host::now_ms() + 300_000,
+                action_id: Some("a1".into()),
+                completed: false,
+                submitted: Some(false),
+            },
+            false,
+        )
+        .unwrap();
+        release_unsent(n, w, Some(&key)).unwrap();
+        let kept = load_json::<PendingNonce>(key.clone()).unwrap();
+        assert_eq!(
+            kept.as_ref().and_then(|r| r.action_id.as_deref()),
+            Some("a1"),
+            "a staged approval is kept"
+        );
+
+        // So is a sent nonce.
+        save_pending(&key, nonce, false).unwrap();
+        release_unsent(n, w, Some(&key)).unwrap();
         assert!(nonce_was_sent(Some(&key)).unwrap(), "a sent nonce is kept");
         let (same, _, _) = owner_nonce(n, w, leaf, body, None).unwrap();
-        assert_eq!(same, fresh);
+        assert_eq!(same, nonce);
 
-        release_unsent(None).unwrap();
+        release_unsent(n, w, None).unwrap();
+    }
+
+    /// Releasing a refused first attempt frees its entry in the wallet's
+    /// nonce index too, or a corrected body keeping the same explicit nonce
+    /// would be told the nonce was used for another action when nothing was
+    /// ever sent with it.
+    #[test]
+    fn a_released_explicit_nonce_may_be_reused_by_a_corrected_body() {
+        let (n, w, leaf) = (Network::Testnet, "main", "send_asset.json");
+        let chosen = 1_700_000_000_000_u64;
+        let refused = br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120","nonce":1700000000000}"#;
+        let corrected = br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"100","nonce":1700000000000}"#;
+        crate::host::test_reset();
+
+        let (_, key, _) = owner_nonce(n, w, leaf, refused, Some(chosen)).unwrap();
+        release_unsent(n, w, key.as_deref()).unwrap();
+        let (nonce, key, completed) = owner_nonce(n, w, leaf, corrected, Some(chosen))
+            .expect("a nonce never sent is free for a corrected body");
+        assert_eq!(nonce, chosen);
+        assert!(!completed);
+
+        // Once sent, the venue has it: a contradicted record cannot quietly
+        // go out under another nonce when the body names this one.
+        save_pending(key.as_deref().unwrap(), nonce, false).unwrap();
+        let petal::DispatchResponse::Error { code, message } =
+            contradicted_explicit_nonce(nonce, "mode")
+        else {
+            panic!("must be an error");
+        };
+        assert_eq!(code, -3);
+        assert!(message.contains("fresh nonce"), "{message}");
+        assert!(!message.contains("different action"), "{message}");
     }
 
     #[test]
