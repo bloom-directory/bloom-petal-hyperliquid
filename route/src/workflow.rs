@@ -571,8 +571,15 @@ fn discard_pending(key: &str) -> Result<(), DispatchResponse> {
 ///
 /// Nothing is released once a ceremony has been staged for the record (it
 /// then carries an action id: the owner's tap is in flight, and the
-/// approval's own expiry bounds how stale the timestamp can get) or once the
-/// nonce carries a sent marker.
+/// approval's own expiry bounds how stale the timestamp can get), once the
+/// nonce carries a sent marker, or when the record does not say it was never
+/// sent: a record written before `submitted` existed is possibly sent, and
+/// releasing it would tell the retry that nothing was.
+///
+/// The index entry goes only when it is this record's, which an entry that
+/// names its route and body says. A bare digest predates the route and may
+/// be another route's reservation of the same bytes; it stays, so other
+/// bytes under that nonce are told it belongs to another action.
 fn release_unsent(n: Network, w: &str, key: Option<&str>) -> Result<(), DispatchResponse> {
     let Some(key) = key else {
         return Ok(());
@@ -583,11 +590,20 @@ fn release_unsent(n: Network, w: &str, key: Option<&str>) -> Result<(), Dispatch
     let Some(record) = load_json::<PendingNonce>(key.to_owned())? else {
         return Ok(());
     };
-    if record.action_id.is_some() {
+    if record.action_id.is_some() || record.submitted != Some(false) {
         return Ok(());
     }
     discard_pending(key)?;
     let index_entry = format!("{}/{}.json", nonce_index_prefix(n, w), record.nonce);
+    let points_here = match load_json::<NonceIndexEntry>(index_entry.clone())? {
+        Some(NonceIndexEntry::Routed { digest, leaf }) => {
+            owner_nonce_key_for_digest(n, w, &leaf, &digest) == key
+        }
+        Some(NonceIndexEntry::Digest(_)) | None => false,
+    };
+    if !points_here {
+        return Ok(());
+    }
     match crate::host::store_del(&index_entry) {
         Ok(()) | Err(SdkError::Host(HostStatus::NotFound)) => Ok(()),
         Err(e) => Err(backend(e.message())),
@@ -881,7 +897,13 @@ fn owner_nonce(
             reserve_explicit_nonce(n, w, leaf, nonce, &marker)?;
             nonce
         }
-        None => reserve_nonce(&nonce_index_prefix(n, w), &marker)?,
+        None => reserve_nonce(
+            &nonce_index_prefix(n, w),
+            &NonceIndexEntry::Routed {
+                digest: marker,
+                leaf: leaf.to_owned(),
+            },
+        )?,
     };
     let candidate = PendingNonce {
         nonce,
@@ -1008,6 +1030,16 @@ fn nonce_index_prefix(n: Network, w: &str) -> String {
     ])
 }
 
+/// What the wallet's nonce index holds for a nonce: the digest of the body
+/// that took it and the route that holds it. Entries written before the
+/// route was recorded are the digest alone, and still read.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum NonceIndexEntry {
+    Routed { digest: String, leaf: String },
+    Digest(String),
+}
+
 /// Reserve a nonce the caller chose. The same body may take it again, which
 /// is a retry. A nonce this Petal already holds for other bytes is refused,
 /// since Hyperliquid accepts a nonce once and the send could only fail; what
@@ -1023,10 +1055,12 @@ fn nonce_index_prefix(n: Network, w: &str) -> String {
 /// is advised only when nothing was sent under it, or when the nonce belongs
 /// to another route, which is a different action however its bytes read.
 ///
-/// The index holds a digest, not a route, so the record is looked up under
-/// this route and must name this nonce: the same bytes written to two routes
-/// leave two records with one digest, and the other route's nonce must not be
-/// described by this route's record.
+/// An entry names the route that holds the nonce, so another route's bytes
+/// are a different action however they read, and a reservation this route
+/// releases cannot free a nonce another route still holds. Entries written
+/// before the route was recorded hold a digest alone; for those the record
+/// is looked up under this route and must name this nonce, since the same
+/// bytes written to two routes leave two records with one digest.
 fn reserve_explicit_nonce(
     n: Network,
     w: &str,
@@ -1035,21 +1069,39 @@ fn reserve_explicit_nonce(
     marker: &str,
 ) -> Result<(), DispatchResponse> {
     let key = format!("{}/{nonce}.json", nonce_index_prefix(n, w));
-    let existing = match save_json_new(key.clone(), &marker, false) {
+    let entry = NonceIndexEntry::Routed {
+        digest: marker.to_owned(),
+        leaf: leaf.to_owned(),
+    };
+    let existing = match save_json_new(key.clone(), &entry, false) {
         Ok(()) => return Ok(()),
-        Err(first_error) => match load_json::<String>(key)? {
-            Some(existing) if existing == marker => return Ok(()),
+        Err(first_error) => match load_json::<NonceIndexEntry>(key)? {
             Some(existing) => existing,
             None => return Err(first_error),
         },
     };
+    let different_action = || {
+        invalid(format!(
+            "nonce {nonce} was already used by this Petal for a different action; Hyperliquid accepts a nonce once, so choose another or omit nonce"
+        ))
+    };
+    let existing = match existing {
+        NonceIndexEntry::Routed { leaf: holder, .. } if holder != leaf => {
+            return Err(different_action());
+        }
+        NonceIndexEntry::Routed { digest, .. } | NonceIndexEntry::Digest(digest) => digest,
+    };
+    if existing == marker {
+        // The entry was written and the record was not; the same bytes take
+        // it up. A bare digest may be another route's, which the record
+        // under this route would have shown had it been this route's.
+        return Ok(());
+    }
     let prior_key = owner_nonce_key_for_digest(n, w, leaf, &existing);
     let Some(prior) =
         load_json::<PendingNonce>(prior_key.clone())?.filter(|prior| prior.nonce == nonce)
     else {
-        return Err(invalid(format!(
-            "nonce {nonce} was already used by this Petal for a different action; Hyperliquid accepts a nonce once, so choose another or omit nonce"
-        )));
+        return Err(different_action());
     };
     // Said without "other bytes": `approve_builder_fee.json` keys its record
     // on the body and a generation, so its exact body, written again after
@@ -1069,12 +1121,12 @@ fn reserve_explicit_nonce(
         "nonce {nonce} is reserved by this Petal for an earlier {leaf} body with other bytes that was never sent; a retry must repeat the exact body, so repeat it, or choose another nonce or omit nonce"
     )))
 }
-fn reserve_nonce(prefix: &str, marker: &str) -> Result<u64, DispatchResponse> {
+fn reserve_nonce(prefix: &str, entry: &(impl Serialize + ?Sized)) -> Result<u64, DispatchResponse> {
     let now = crate::host::now_ms();
     for offset in 0..1024_u64 {
         let nonce = now.saturating_add(offset);
         let key = format!("{prefix}/{nonce}.json");
-        match save_json_new(key.clone(), &marker, false) {
+        match save_json_new(key.clone(), entry, false) {
             Ok(()) => return Ok(nonce),
             Err(first_error) => match load_bytes(&key) {
                 Ok(Some(_)) => continue,
@@ -5586,13 +5638,16 @@ mod tests {
             explicit_nonce_refusal(owner_nonce(n, w, "order.json", reformatted, Some(chosen)));
         assert!(message.contains("different action"), "{message}");
 
-        // The index holds a digest, not a route. The same bytes written to
-        // two routes leave two records with one digest, and the nonce one
-        // route holds must not be described by the other route's record:
-        // the record found under this route has to name this nonce.
+        // An index entry written before the route was recorded holds a
+        // digest alone. The same bytes written to two routes leave two
+        // records with one digest, and the nonce one route holds must not be
+        // described by the other route's record: the record found under this
+        // route has to name this nonce.
         crate::host::test_reset();
         let elsewhere = 1_700_000_000_123_u64;
         owner_nonce(n, w, "withdraw.json", first, Some(elsewhere)).unwrap();
+        let legacy = format!("{}/{elsewhere}.json", nonce_index_prefix(n, w));
+        save_json(legacy, &body_digest(first), false).unwrap();
         let (own, _, _) = owner_nonce(n, w, leaf, first, None).unwrap();
         assert_ne!(own, elsewhere, "this route's record holds its own nonce");
         let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, reformatted, Some(elsewhere)));
@@ -5612,6 +5667,112 @@ mod tests {
             Some(chosen),
         ));
         assert!(message.contains("withdrawals/<nonce>.json"), "{message}");
+    }
+
+    /// Withdraw and usdSend bodies read the same, so the same bytes are valid
+    /// on two routes. Each index entry names the route that holds its nonce:
+    /// the other route is refused outright, and releasing one route's
+    /// reservation never frees a nonce another route still holds.
+    #[test]
+    fn a_nonce_one_route_holds_is_not_adopted_or_freed_by_another() {
+        let (n, w) = (Network::Testnet, "main");
+        let chosen = 1_700_000_000_000_u64;
+        let body = br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120","nonce":1700000000000}"#;
+        let other = br#"{"destination":"0x0000000000000000000000000000000000000002","amount":"500","nonce":1700000000000}"#;
+        crate::host::test_reset();
+
+        let (_, withdraw_key, _) = owner_nonce(n, w, "withdraw.json", body, Some(chosen)).unwrap();
+        let withdraw_key = withdraw_key.unwrap();
+        let message =
+            explicit_nonce_refusal(owner_nonce(n, w, "usd_send.json", body, Some(chosen)));
+        assert!(message.contains("different action"), "{message}");
+        let send_key = owner_nonce_key(n, w, "usd_send.json", body);
+        assert!(
+            load_json::<PendingNonce>(send_key.clone())
+                .unwrap()
+                .is_none()
+        );
+
+        // A record under the other route pointing at this nonce, as one
+        // adopted before entries named their route would be, does not take
+        // the entry with it when it is released.
+        save_json(
+            send_key.clone(),
+            &PendingNonce {
+                nonce: chosen,
+                expires_ms: u64::MAX,
+                action_id: None,
+                completed: false,
+                submitted: Some(false),
+            },
+            false,
+        )
+        .unwrap();
+        release_unsent(n, w, Some(&send_key)).unwrap();
+        assert!(load_json::<PendingNonce>(send_key).unwrap().is_none());
+        let index = format!("{}/{chosen}.json", nonce_index_prefix(n, w));
+        assert!(
+            load_bytes(&index).unwrap().is_some(),
+            "the withdrawal's entry stays"
+        );
+        let message =
+            explicit_nonce_refusal(owner_nonce(n, w, "withdraw.json", other, Some(chosen)));
+        assert!(message.contains("never sent"), "{message}");
+
+        // Releasing the holder frees it.
+        release_unsent(n, w, Some(&withdraw_key)).unwrap();
+        assert!(
+            load_bytes(&index).unwrap().is_none(),
+            "the holder's release frees its entry"
+        );
+
+        // An entry from before routes were recorded is not known to be this
+        // record's, so a release leaves it; other bytes are then told the
+        // nonce belongs to another action rather than handed it.
+        let (_, key, _) = owner_nonce(n, w, "withdraw.json", body, Some(chosen)).unwrap();
+        save_json(index.clone(), &body_digest(body), false).unwrap();
+        release_unsent(n, w, key.as_deref()).unwrap();
+        assert!(
+            load_bytes(&index).unwrap().is_some(),
+            "a bare digest is left alone"
+        );
+        let message =
+            explicit_nonce_refusal(owner_nonce(n, w, "withdraw.json", other, Some(chosen)));
+        assert!(message.contains("different action"), "{message}");
+    }
+
+    /// A record from before `submitted` existed does not say it was never
+    /// sent, and is treated as possibly sent everywhere else. A refusal
+    /// before the ceremony must not release it: the retry would be told
+    /// nothing was sent and take a fresh nonce for a transfer that may have
+    /// gone out.
+    #[test]
+    fn a_record_that_may_have_been_sent_is_not_released() {
+        let (n, w, leaf) = (Network::Testnet, "main", "usd_send.json");
+        let body =
+            br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120"}"#;
+        crate::host::test_reset();
+
+        let (nonce, key, _) = owner_nonce(n, w, leaf, body, None).unwrap();
+        let key = key.unwrap();
+        save_json(
+            key.clone(),
+            &json!({"nonce": nonce, "expires_ms": u64::MAX, "completed": false}),
+            false,
+        )
+        .unwrap();
+        let legacy = load_json::<PendingNonce>(key.clone()).unwrap().unwrap();
+        assert_eq!(legacy.submitted, None);
+
+        release_unsent(n, w, Some(&key)).unwrap();
+        assert!(
+            load_json::<PendingNonce>(key.clone()).unwrap().is_some(),
+            "kept"
+        );
+        let (again, again_key, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert_eq!(again, nonce, "the retry resumes the same nonce");
+        assert_eq!(again_key.as_deref(), Some(key.as_str()));
+        assert!(!completed);
     }
 
     /// A refusal before the ceremony (mode, unapproved builder) on a first
