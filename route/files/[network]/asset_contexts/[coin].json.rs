@@ -28,6 +28,7 @@ petal::route_file!(spec: petal::http_read_spec(5_000), read: |ctx: &petal::Ctx| 
         })
     {
         return petal::read_json_value(&crate::serde_json::json!({
+            "asset_id": index,
             "meta": asset,
             "context": contexts.get(index).cloned().unwrap_or(crate::serde_json::Value::Null)
         }));
