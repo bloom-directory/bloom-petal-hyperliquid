@@ -1022,6 +1022,11 @@ fn nonce_index_prefix(n: Network, w: &str) -> String {
 /// where to look, as `withdraw_resume` does for a withdrawal. A fresh nonce
 /// is advised only when nothing was sent under it, or when the nonce belongs
 /// to another route, which is a different action however its bytes read.
+///
+/// The index holds a digest, not a route, so the record is looked up under
+/// this route and must name this nonce: the same bytes written to two routes
+/// leave two records with one digest, and the other route's nonce must not be
+/// described by this route's record.
 fn reserve_explicit_nonce(
     n: Network,
     w: &str,
@@ -1039,14 +1044,19 @@ fn reserve_explicit_nonce(
         },
     };
     let prior_key = owner_nonce_key_for_digest(n, w, leaf, &existing);
-    let Some(prior) = load_json::<PendingNonce>(prior_key.clone())? else {
+    let Some(prior) =
+        load_json::<PendingNonce>(prior_key.clone())?.filter(|prior| prior.nonce == nonce)
+    else {
         return Err(invalid(format!(
             "nonce {nonce} was already used by this Petal for a different action; Hyperliquid accepts a nonce once, so choose another or omit nonce"
         )));
     };
+    // Said without "other bytes": `approve_builder_fee.json` keys its record
+    // on the body and a generation, so its exact body, written again after
+    // the approval completed, arrives here too.
     if prior.completed {
         return Err(invalid(format!(
-            "nonce {nonce} already executed on Hyperliquid for an earlier {leaf} body with other bytes. If this is that write again, reformatted, it is done and nothing was sent; a retry must repeat the exact body. If it is a different action, choose another nonce or omit nonce"
+            "nonce {nonce} already executed on Hyperliquid for an earlier {leaf} write, and this body is not the one recorded for it. If this is that write again, it is done and nothing was sent. If it is a different action, choose another nonce or omit nonce"
         )));
     }
     if nonce_was_sent(Some(&prior_key))? || prior.submitted != Some(false) {
@@ -5575,6 +5585,19 @@ mod tests {
         let message =
             explicit_nonce_refusal(owner_nonce(n, w, "order.json", reformatted, Some(chosen)));
         assert!(message.contains("different action"), "{message}");
+
+        // The index holds a digest, not a route. The same bytes written to
+        // two routes leave two records with one digest, and the nonce one
+        // route holds must not be described by the other route's record:
+        // the record found under this route has to name this nonce.
+        crate::host::test_reset();
+        let elsewhere = 1_700_000_000_123_u64;
+        owner_nonce(n, w, "withdraw.json", first, Some(elsewhere)).unwrap();
+        let (own, _, _) = owner_nonce(n, w, leaf, first, None).unwrap();
+        assert_ne!(own, elsewhere, "this route's record holds its own nonce");
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, reformatted, Some(elsewhere)));
+        assert!(message.contains("different action"), "{message}");
+        assert!(!message.contains("never sent"), "{message}");
 
         // A withdrawal is pointed at its own record, as `withdraw_resume`
         // would have been had the refusal not come first.
