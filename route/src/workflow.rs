@@ -524,13 +524,22 @@ fn submitted_record(existing: Option<PendingNonce>, nonce: u64, completed: bool)
     }
 }
 
-/// Whether the nonce under `key` was ever sent to Hyperliquid, by the marker
-/// `save_pending` creates before the first send and never removes.
+/// Whether the nonce under `key` may have been sent to Hyperliquid: by the
+/// marker `save_pending` creates before the first send and never removes, or
+/// by a record that does not say it was never sent. A record written before
+/// `submitted` existed says nothing about a send, and a record marked
+/// submitted whose marker is missing was sent; both are possibly sent, and
+/// every pre-send check yields to that, so the retry resends the nonce and
+/// the venue settles it rather than being told nothing was sent.
 fn nonce_was_sent(key: Option<&str>) -> Result<bool, DispatchResponse> {
-    match key {
-        Some(key) => Ok(load_bytes(&sent_marker_key(key))?.is_some()),
-        None => Ok(false),
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    if load_bytes(&sent_marker_key(key))?.is_some() {
+        return Ok(true);
     }
+    Ok(load_json::<PendingNonce>(key.to_owned())?
+        .is_some_and(|record| record.submitted != Some(false)))
 }
 
 /// Forget a nonce record, so the next `owner_nonce` for the same body
@@ -571,10 +580,10 @@ fn discard_pending(key: &str) -> Result<(), DispatchResponse> {
 ///
 /// Nothing is released once a ceremony has been staged for the record (it
 /// then carries an action id: the owner's tap is in flight, and the
-/// approval's own expiry bounds how stale the timestamp can get), once the
-/// nonce carries a sent marker, or when the record does not say it was never
-/// sent: a record written before `submitted` existed is possibly sent, and
-/// releasing it would tell the retry that nothing was.
+/// approval's own expiry bounds how stale the timestamp can get) or once
+/// `nonce_was_sent` says the nonce may have been: a record written before
+/// `submitted` existed is possibly sent, and releasing it would tell the
+/// retry that nothing was.
 ///
 /// The index entry goes only when it is this record's, which an entry that
 /// names its route and body says. A bare digest predates the route and may
@@ -590,7 +599,7 @@ fn release_unsent(n: Network, w: &str, key: Option<&str>) -> Result<(), Dispatch
     let Some(record) = load_json::<PendingNonce>(key.to_owned())? else {
         return Ok(());
     };
-    if record.action_id.is_some() || record.submitted != Some(false) {
+    if record.action_id.is_some() {
         return Ok(());
     }
     discard_pending(key)?;
@@ -1111,7 +1120,7 @@ fn reserve_explicit_nonce(
             "nonce {nonce} already executed on Hyperliquid for an earlier {leaf} write, and this body is not the one recorded for it. If this is that write again, it is done and nothing was sent. If it is a different action, choose another nonce or omit nonce"
         )));
     }
-    if nonce_was_sent(Some(&prior_key))? || prior.submitted != Some(false) {
+    if nonce_was_sent(Some(&prior_key))? {
         return Err(invalid(format!(
             "nonce {nonce} was already sent to Hyperliquid for an earlier {leaf} body with other bytes, and its outcome is not confirmed here. If this is that write again, reformatted, it may already have executed, and a fresh nonce is a new action that can duplicate it: first reconcile through last_response.json and {}, and choose another nonce only if it did not execute. A retry must repeat the exact body that sent it",
             reconcile_reads(leaf)
@@ -5763,6 +5772,10 @@ mod tests {
         .unwrap();
         let legacy = load_json::<PendingNonce>(key.clone()).unwrap().unwrap();
         assert_eq!(legacy.submitted, None);
+        assert!(
+            nonce_was_sent(Some(&key)).unwrap(),
+            "a record silent on sending is possibly sent"
+        );
 
         release_unsent(n, w, Some(&key)).unwrap();
         assert!(
@@ -5773,6 +5786,30 @@ mod tests {
         assert_eq!(again, nonce, "the retry resumes the same nonce");
         assert_eq!(again_key.as_deref(), Some(key.as_str()));
         assert!(!completed);
+
+        // The pre-send checks yield to it too: the mode check would reach
+        // the venue here, which the test build cannot, so passing is the
+        // proof it did not run.
+        remember_owner_address(w, "0x9bb7c5d75a745ebdbce3674dc3c1f0659af50c63");
+        preflight_account_mode(n, w, Some(&key), "usdSend")
+            .expect("a possibly sent transfer is the venue's to settle");
+
+        // A record marked submitted with its marker missing was sent.
+        save_json(
+            key.clone(),
+            &PendingNonce {
+                nonce,
+                expires_ms: u64::MAX,
+                action_id: None,
+                completed: false,
+                submitted: Some(true),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(nonce_was_sent(Some(&key)).unwrap());
+        release_unsent(n, w, Some(&key)).unwrap();
+        assert!(load_json::<PendingNonce>(key).unwrap().is_some(), "kept");
     }
 
     /// A refusal before the ceremony (mode, unapproved builder) on a first
