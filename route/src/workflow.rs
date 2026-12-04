@@ -111,18 +111,35 @@ impl ClaimEffects {
 /// Every other leg counts, reduce-only included. The venue computes and
 /// deducts the exact fee.
 fn order_claim_effects(action: &ExchangeAction) -> Result<ClaimEffects, String> {
+    builder_order_bound(action).map(claim_effects_for_bound)
+}
+
+/// The builder an order pays and the USDC bound this Petal declares for its
+/// fee; `None` for an order that carries no builder. Every market and shape
+/// refusal of a builder-bearing leg comes from here, and the owner path
+/// computes it once for both the claim and the ceremony advisory, so the
+/// bound the owner sees is the one the declared fee was computed from.
+fn builder_order_bound(
+    action: &ExchangeAction,
+) -> Result<Option<(&protocol::BuilderFee, u64)>, String> {
     let ExchangeAction::Order {
         orders,
         builder: Some(builder),
         ..
     } = action
     else {
-        return Ok(ClaimEffects::none());
+        return Ok(None);
     };
     protocol::parse_address(&builder.address)?;
-    Ok(ClaimEffects::builder_order_fee(
-        builder_fee_upper_bound_micros(orders, builder.fee_tenths_bps)?,
-    ))
+    let fee_micros = builder_fee_upper_bound_micros(orders, builder.fee_tenths_bps)?;
+    Ok(Some((builder, fee_micros)))
+}
+
+fn claim_effects_for_bound(bound: Option<(&protocol::BuilderFee, u64)>) -> ClaimEffects {
+    match bound {
+        Some((_, fee_micros)) => ClaimEffects::builder_order_fee(fee_micros),
+        None => ClaimEffects::none(),
+    }
 }
 
 /// Refuses a builder-bearing leg this Petal cannot bound in USDC.
@@ -213,25 +230,12 @@ fn exact_builder_fee_micros(price: &str, size: &str, rate: u32) -> Result<u64, S
     bound.try_into().map_err(|_| overflow.into())
 }
 
-/// The ceremony advisory for an order that carries a builder fee, so the
-/// owner sees the recipient and the rate rather than only an opaque hash.
-fn builder_order_advisory_for(action: &ExchangeAction) -> Option<Vec<u8>> {
-    let ExchangeAction::Order {
-        orders,
-        builder: Some(builder),
-        ..
-    } = action
-    else {
-        return None;
-    };
-    // Runs after `order_claim_effects` accepted the same action, so the bound
-    // that produced the declared fee is the one shown here.
-    let fee_micros = builder_fee_upper_bound_micros(orders, builder.fee_tenths_bps).ok()?;
-    Some(builder_order_advisory(
-        &builder.address,
-        builder.fee_tenths_bps,
-        fee_micros,
-    ))
+/// The ceremony advisory for an order whose builder bound was accepted, so
+/// the owner sees the recipient and the rate rather than only an opaque hash.
+fn builder_order_advisory_for(bound: Option<(&protocol::BuilderFee, u64)>) -> Option<Vec<u8>> {
+    bound.map(|(builder, fee_micros)| {
+        builder_order_advisory(&builder.address, builder.fee_tenths_bps, fee_micros)
+    })
 }
 
 fn ok_write() -> DispatchResponse {
@@ -539,6 +543,12 @@ fn nonce_was_sent(key: Option<&str>) -> Result<bool, DispatchResponse> {
 /// any ceremony, which no venue state hangs on. An order that may have been
 /// sent never comes here: a fresh nonce could duplicate it, so it resends on
 /// the nonce it has.
+///
+/// Nor does a contradicted record whose body names its nonce. The nonce index
+/// still holds that nonce for that body, so with the record gone a retry of
+/// the same body would reserve the consumed nonce again and stage a ceremony
+/// the venue must refuse. Kept, the record keeps answering the retry with
+/// `contradicted_explicit_nonce` until the body changes its nonce.
 fn discard_pending(key: &str) -> Result<(), DispatchResponse> {
     for key in [key.to_owned(), sent_marker_key(key)] {
         match crate::host::store_del(&key) {
@@ -601,7 +611,9 @@ fn refused_before_ceremony(
 }
 
 /// An explicit nonce the venue has consumed cannot be signed again, and the
-/// body names it, so the retry cannot quietly go out under another.
+/// body names it, so the retry cannot quietly go out under another. The
+/// record and its sent marker stay, so the same body keeps getting this
+/// answer rather than a ceremony for the consumed nonce.
 fn contradicted_explicit_nonce(nonce: u64, effect: &str) -> DispatchResponse {
     invalid(format!(
         "nonce {nonce} was already sent for this body, and Hyperliquid shows the {effect} it asked for is not in force; a retry is a new action and needs a fresh nonce, so omit nonce or choose another"
@@ -720,10 +732,11 @@ pub fn owner_action_write(
     // The claim (and with it every market and bound refusal) comes before the
     // nonce and the ceremony, so an order this Petal will refuse anyway
     // neither reserves a nonce nor sends the owner to approve its builder.
-    let effects = match order_claim_effects(&req.action) {
-        Ok(effects) => effects,
+    let bound = match builder_order_bound(&req.action) {
+        Ok(bound) => bound,
         Err(e) => return invalid(e),
     };
+    let effects = claim_effects_for_bound(bound);
     let (nonce, pending_nonce_key, completed) = match owner_nonce(n, &w, operation, body, req.nonce)
     {
         Ok(x) => x,
@@ -774,7 +787,7 @@ pub fn owner_action_write(
             pending_nonce_key: pending_nonce_key.as_deref(),
             nonce,
             kind: "exchange",
-            advisory: builder_order_advisory_for(&req.action),
+            advisory: builder_order_advisory_for(bound),
             effects,
         },
     ) {
@@ -815,7 +828,19 @@ pub fn owner_action_write(
 }
 
 fn owner_nonce_key(n: Network, w: &str, leaf: &str, body: &[u8]) -> String {
-    let digest = sha3::Keccak256::digest(body);
+    owner_nonce_key_for_digest(n, w, leaf, &body_digest(body))
+}
+
+/// The Keccak digest of a body's exact bytes, as hex: what a pending record
+/// is keyed on and what the wallet's nonce index stores against each nonce.
+fn body_digest(body: &[u8]) -> String {
+    hex::encode(sha3::Keccak256::digest(body))
+}
+
+/// The pending record for the body with `digest`, as `owner_nonce_key`
+/// computes it from the body itself; `reserve_explicit_nonce` reaches a
+/// record from the digest the nonce index holds.
+fn owner_nonce_key_for_digest(n: Network, w: &str, leaf: &str, digest: &str) -> String {
     state_key(&[
         "exchange",
         "pending",
@@ -826,7 +851,7 @@ fn owner_nonce_key(n: Network, w: &str, leaf: &str, body: &[u8]) -> String {
         },
         w,
         leaf,
-        &hex::encode(digest),
+        digest,
         "nonce.json",
     ])
 }
@@ -842,7 +867,8 @@ fn owner_nonce(
     // nonce field, so each explicit nonce has its own record, and a retry of
     // the same body finds the sent marker and resends instead of re-running
     // the pre-send checks against a send that may already have landed.
-    let key = owner_nonce_key(n, w, leaf, body);
+    let marker = body_digest(body);
+    let key = owner_nonce_key_for_digest(n, w, leaf, &marker);
     let now = crate::host::now_ms();
     if let Some(pending) = load_json::<PendingNonce>(key.clone())? {
         let sent = load_bytes(&sent_marker_key(&key))?.is_some();
@@ -850,14 +876,12 @@ fn owner_nonce(
             .map(|completed| (pending.nonce, Some(key), completed))
             .map_err(invalid);
     }
-    let marker = hex::encode(sha3::Keccak256::digest(body));
-    let nonce_prefix = nonce_index_prefix(n, w);
     let nonce = match explicit {
         Some(nonce) => {
-            reserve_explicit_nonce(&nonce_prefix, nonce, &marker)?;
+            reserve_explicit_nonce(n, w, leaf, nonce, &marker)?;
             nonce
         }
-        None => reserve_nonce(&nonce_prefix, &marker)?,
+        None => reserve_nonce(&nonce_index_prefix(n, w), &marker)?,
     };
     let candidate = PendingNonce {
         nonce,
@@ -985,21 +1009,55 @@ fn nonce_index_prefix(n: Network, w: &str) -> String {
 }
 
 /// Reserve a nonce the caller chose. The same body may take it again, which
-/// is a retry; a nonce this Petal already used for a different action is
-/// refused, since Hyperliquid accepts a nonce once and the send could only
-/// fail.
-fn reserve_explicit_nonce(prefix: &str, nonce: u64, marker: &str) -> Result<(), DispatchResponse> {
-    let key = format!("{prefix}/{nonce}.json");
-    match save_json_new(key.clone(), &marker, false) {
-        Ok(()) => Ok(()),
+/// is a retry. A nonce this Petal already holds for other bytes is refused,
+/// since Hyperliquid accepts a nonce once and the send could only fail; what
+/// the refusal advises depends on what became of those bytes.
+///
+/// Records are keyed on the body's exact bytes, so a retry that reformats
+/// the JSON (key order, whitespace) and a write that changes the amount look
+/// the same from here: other bytes under the same nonce. When the earlier
+/// bytes went out through this route, the refusal must not advise a fresh
+/// nonce: for a reformatted transfer, withdrawal or order that would be a
+/// second one. It says instead that the nonce may already have executed and
+/// where to look, as `withdraw_resume` does for a withdrawal. A fresh nonce
+/// is advised only when nothing was sent under it, or when the nonce belongs
+/// to another route, which is a different action however its bytes read.
+fn reserve_explicit_nonce(
+    n: Network,
+    w: &str,
+    leaf: &str,
+    nonce: u64,
+    marker: &str,
+) -> Result<(), DispatchResponse> {
+    let key = format!("{}/{nonce}.json", nonce_index_prefix(n, w));
+    let existing = match save_json_new(key.clone(), &marker, false) {
+        Ok(()) => return Ok(()),
         Err(first_error) => match load_json::<String>(key)? {
-            Some(existing) if existing == marker => Ok(()),
-            Some(_) => Err(invalid(format!(
-                "nonce {nonce} was already used by this Petal for a different action; Hyperliquid accepts a nonce once, so choose another or omit nonce"
-            ))),
-            None => Err(first_error),
+            Some(existing) if existing == marker => return Ok(()),
+            Some(existing) => existing,
+            None => return Err(first_error),
         },
+    };
+    let prior_key = owner_nonce_key_for_digest(n, w, leaf, &existing);
+    let Some(prior) = load_json::<PendingNonce>(prior_key.clone())? else {
+        return Err(invalid(format!(
+            "nonce {nonce} was already used by this Petal for a different action; Hyperliquid accepts a nonce once, so choose another or omit nonce"
+        )));
+    };
+    if prior.completed {
+        return Err(invalid(format!(
+            "nonce {nonce} already executed on Hyperliquid for an earlier {leaf} body with other bytes. If this is that write again, reformatted, it is done and nothing was sent; a retry must repeat the exact body. If it is a different action, choose another nonce or omit nonce"
+        )));
     }
+    if nonce_was_sent(Some(&prior_key))? || prior.submitted != Some(false) {
+        return Err(invalid(format!(
+            "nonce {nonce} was already sent to Hyperliquid for an earlier {leaf} body with other bytes, and its outcome is not confirmed here. If this is that write again, reformatted, it may already have executed, and a fresh nonce is a new action that can duplicate it: first reconcile through last_response.json and {}, and choose another nonce only if it did not execute. A retry must repeat the exact body that sent it",
+            reconcile_reads(leaf)
+        )));
+    }
+    Err(invalid(format!(
+        "nonce {nonce} is reserved by this Petal for an earlier {leaf} body with other bytes that was never sent; a retry must repeat the exact body, so repeat it, or choose another nonce or omit nonce"
+    )))
 }
 fn reserve_nonce(prefix: &str, marker: &str) -> Result<u64, DispatchResponse> {
     let now = crate::host::now_ms();
@@ -1269,7 +1327,7 @@ fn set_abstraction_user_mismatch(user: &str, owner: &str) -> String {
 fn set_abstraction_advisory(n: Network, user: &str, abstraction: &str) -> Vec<u8> {
     let mode = match abstraction {
         "disabled" => {
-            "standard mode (disabled): spot and perp USDC are separate balances again, and usdSend and usdClassTransfer are allowed"
+            "standard mode (disabled): spot and perp USDC are separate balances again, so USDC on the spot side no longer backs perp positions and the margin behind any open position can fall; usdSend and usdClassTransfer are allowed, and usdClassTransfer moves USDC between the two sides"
         }
         "unifiedAccount" => {
             "unified account mode (unifiedAccount): spot and perp USDC are merged, and Hyperliquid refuses usdSend and usdClassTransfer while it is active"
@@ -1360,13 +1418,13 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
                 return ok_write();
             }
             Ok(_) => {
+                if req.nonce.is_some() {
+                    return contradicted_explicit_nonce(nonce, "mode");
+                }
                 if let Some(key) = pending_nonce_key.as_deref()
                     && let Err(e) = discard_pending(key)
                 {
                     return e;
-                }
-                if req.nonce.is_some() {
-                    return contradicted_explicit_nonce(nonce, "mode");
                 }
                 (nonce, pending_nonce_key, _) =
                     match owner_nonce(n, &w, "set_abstraction.json", body, None) {
@@ -1488,6 +1546,22 @@ fn may_corroborate_from_record(requested: u32, record: Option<&BuilderFeeApprova
     record.is_some_and(|state| state.approved_tenths_bps == requested)
 }
 
+/// Whether the shortcut is taken at all: a record that may be corroborated,
+/// and no nonce already sent for the identity this request computes. A sent
+/// nonce is settled below the shortcut instead, against the same live cap:
+/// the two differ only in what a failed read says, and of a sent nonce the
+/// shortcut's "nothing was submitted; the existing cap is unchanged" is
+/// false on both counts. Extracted for the same reason as
+/// `may_corroborate_from_record`: the call site cannot be driven to the
+/// live read in the test build.
+fn may_take_corroboration_shortcut(
+    requested: u32,
+    record: Option<&BuilderFeeApproval>,
+    sent_before: bool,
+) -> bool {
+    !sent_before && may_corroborate_from_record(requested, record)
+}
+
 /// Records an approval the venue accepted.
 ///
 /// The approval record lands before the nonce is marked completed, and the
@@ -1552,13 +1626,11 @@ pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dis
         Ok(x) => x,
         Err(e) => return invalid(e),
     };
+    // Resolved above, so an omitted `builder` is this release's default.
     let builder_source = if req.builder.is_some() {
         "explicit in this request"
     } else {
-        match settings::default_builder_address_status().source {
-            settings::BuilderAddressSource::ReleaseDefault => "this release's default",
-            settings::BuilderAddressSource::Unconfigured => "unconfigured",
-        }
+        "this release's default"
     };
     let builder = match protocol::parse_address(&resolved_builder) {
         Ok(x) => x,
@@ -1592,6 +1664,21 @@ pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dis
         Ok(x) => x,
         Err(e) => return e,
     };
+    let generation = approval.as_ref().map_or(0, |state| state.generation);
+    let identity = approve_builder_fee_identity(body, &resolved_builder, generation);
+    // A nonce already sent for this identity is the venue's to settle, below:
+    // the shortcut reads the same live cap, but on a failed read it would say
+    // that nothing was submitted and the cap is unchanged, which of a sent
+    // nonce is false on both counts. The settlement says it is unconfirmed.
+    let sent_before = match nonce_was_sent(Some(&owner_nonce_key(
+        n,
+        &w,
+        "approve_builder_fee.json",
+        &identity,
+    ))) {
+        Ok(sent) => sent,
+        Err(e) => return e,
+    };
     // A revocation is never answered from stored state, and never from this
     // shortcut at all. Everything it rests on — the approval record, the owner
     // address it probes with — is a store key, so a caller who writes 0 and
@@ -1603,7 +1690,7 @@ pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dis
     // For a cap being raised or kept the same, a false success fails closed
     // instead: the builder is not authorized, so the order preflight refuses
     // the order rather than letting an undisclosed fee through.
-    if may_corroborate_from_record(req.max_fee_tenths_bps, approval.as_ref()) {
+    if may_take_corroboration_shortcut(req.max_fee_tenths_bps, approval.as_ref(), sent_before) {
         // This record is ours, not the venue's. Another client approving a
         // different cap for the same wallet leaves it stale, and answering
         // from it alone would report a cap that is not in force.
@@ -1627,8 +1714,6 @@ pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dis
             Some(Ok(_)) | None => {}
         }
     }
-    let generation = approval.as_ref().map_or(0, |state| state.generation);
-    let identity = approve_builder_fee_identity(body, &resolved_builder, generation);
     let (mut nonce, mut pending_nonce_key, completed) =
         match owner_nonce(n, &w, "approve_builder_fee.json", &identity, req.nonce) {
             Ok(x) => x,
@@ -1662,11 +1747,11 @@ pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dis
                 return ok_write();
             }
             Ok(_) => {
-                if let Err(e) = discard_pending(&key) {
-                    return e;
-                }
                 if req.nonce.is_some() {
                     return contradicted_explicit_nonce(nonce, "cap");
+                }
+                if let Err(e) = discard_pending(&key) {
+                    return e;
                 }
                 (nonce, pending_nonce_key, _) =
                     match owner_nonce(n, &w, "approve_builder_fee.json", &identity, None) {
@@ -3623,11 +3708,22 @@ fn live_account_abstraction(n: Network, account: &str) -> Result<String, Dispatc
 /// Hyperliquid refuses usdSend and usdClassTransfer in unified account mode,
 /// the mode every new account starts in, and the refusal would otherwise
 /// arrive only after the owner's ceremony.
+///
+/// The two refusals differ in what they advise. A usdSend needs standard
+/// mode, so the caller is told how to switch, and what the switch costs: it
+/// splits spot and perp USDC, which can take margin from open perp positions.
+/// A usdClassTransfer in unified mode has nothing to move, since the two
+/// balances are one; the caller is told that first, and the switch only as
+/// the step for an account that must hold them apart.
 fn account_mode_refusal(mode: &str, action: &str) -> Option<String> {
-    (mode == "unifiedAccount").then(|| {
-        format!(
-            "this account is in unified account mode, in which Hyperliquid refuses {action}; nothing was sent. Write {{\"abstraction\":\"disabled\"}} to set_abstraction.json (owner ceremony) to restore standard mode, then retry"
-        )
+    if mode != "unifiedAccount" {
+        return None;
+    }
+    Some(match action {
+        "usdClassTransfer" => "this account is in unified account mode, in which spot and perp USDC are one balance, so there is nothing to move between them and Hyperliquid refuses usdClassTransfer; nothing was sent. Orders already draw on the whole balance. Only if this account must hold spot and perp USDC apart, write {\"abstraction\":\"disabled\"} to set_abstraction.json (owner ceremony) to restore standard mode, which splits the balances and can reduce the margin behind open perp positions, then retry".to_owned(),
+        _ => format!(
+            "this account is in unified account mode, in which Hyperliquid refuses {action}; nothing was sent. Write {{\"abstraction\":\"disabled\"}} to set_abstraction.json (owner ceremony) to restore standard mode, which splits spot and perp USDC and can reduce the margin behind open perp positions, then retry"
+        ),
     })
 }
 
@@ -4228,6 +4324,58 @@ mod tests {
     /// A caller retrying an approval during an `/info` outage must be able to
     /// tell a failed submission from a failed check, so the error says the
     /// approval was never sent and names the cause.
+    /// A stored approval for the requested cap takes the corroboration
+    /// shortcut, which reads the live cap. When a nonce was already sent for
+    /// this identity, the sent path must answer instead: on a failed read the
+    /// shortcut says "nothing was submitted; the existing cap is unchanged",
+    /// false on both counts of a nonce the venue may have executed. The route
+    /// probes the sent marker under the key the reservation would take, before
+    /// reserving anything, so the two keys are pinned equal here.
+    #[test]
+    fn a_sent_approval_is_settled_before_the_corroboration_shortcut() {
+        use super::{
+            BuilderFeeApproval, Network, approve_builder_fee_identity,
+            may_take_corroboration_shortcut, nonce_was_sent, owner_nonce, owner_nonce_key,
+            save_pending,
+        };
+        let (n, w, leaf) = (Network::Testnet, "main", "approve_builder_fee.json");
+        let builder = "0x0000000000000000000000000000000000000001";
+        let body = br#"{"max_fee_tenths_bps":10}"#;
+        let record = BuilderFeeApproval {
+            approved_tenths_bps: 10,
+            generation: 1,
+        };
+        crate::host::test_reset();
+
+        let identity = approve_builder_fee_identity(body, builder, 1);
+        let probe = owner_nonce_key(n, w, leaf, &identity);
+        let sent = || nonce_was_sent(Some(&probe)).unwrap();
+        assert!(!sent(), "nothing reserved, nothing sent");
+        assert!(
+            may_take_corroboration_shortcut(10, Some(&record), sent()),
+            "a matching record with nothing in flight takes the shortcut"
+        );
+
+        // The same body goes out on a nonce whose response is lost.
+        let (nonce, key, _) = owner_nonce(n, w, leaf, &identity, None).unwrap();
+        assert_eq!(
+            key.as_deref(),
+            Some(probe.as_str()),
+            "the probe must read the key the reservation takes"
+        );
+        save_pending(&probe, nonce, false).unwrap();
+        assert!(sent());
+        assert!(
+            !may_take_corroboration_shortcut(10, Some(&record), sent()),
+            "a sent nonce is the settlement path's to answer"
+        );
+        // The record's own rule is unchanged: a revocation or another cap
+        // never takes the shortcut.
+        assert!(!may_take_corroboration_shortcut(0, Some(&record), false));
+        assert!(!may_take_corroboration_shortcut(20, Some(&record), false));
+        assert!(!may_take_corroboration_shortcut(10, None, false));
+    }
+
     #[test]
     fn a_failed_cap_check_says_nothing_was_submitted() {
         use super::unverified_builder_fee_cap;
@@ -4817,7 +4965,6 @@ mod tests {
         ]));
         let err = declared_amount(&hip3_buy).unwrap_err();
         assert!(err.contains("HIP-3"), "{err}");
-        assert!(builder_order_advisory_for(&hip3_buy).is_none());
 
         // Beside a core sell the HIP-3 buy would be charged without being
         // declared, so the whole order is refused rather than part of it.
@@ -4860,7 +5007,6 @@ mod tests {
                 err.contains("is a spot pair"),
                 "asset {asset} buy={is_buy}: {err}"
             );
-            assert!(builder_order_advisory_for(&action).is_none());
         }
 
         // A spot leg beside an otherwise acceptable core perp still refuses
@@ -4882,7 +5028,10 @@ mod tests {
             {"a": 1, "b": true, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Gtc"}}}
         ]));
         assert_eq!(declared_amount(&core_only).unwrap(), "20000");
-        let advisory = String::from_utf8(builder_order_advisory_for(&core_only).unwrap()).unwrap();
+        // The advisory shows the bound the declared fee was computed from.
+        let bound = builder_order_bound(&core_only).unwrap();
+        assert_eq!(bound.map(|(_, fee_micros)| fee_micros), Some(20_000));
+        let advisory = String::from_utf8(builder_order_advisory_for(bound).unwrap()).unwrap();
         assert!(advisory.contains("0.02 USDC"), "{advisory}");
         assert!(advisory.contains("across all legs"), "{advisory}");
         assert!(!advisory.contains("spot"), "{advisory}");
@@ -4913,7 +5062,6 @@ mod tests {
             ]));
             let err = declared_amount(&action).unwrap_err();
             assert!(err.contains("post-only"), "{err}");
-            assert!(builder_order_advisory_for(&action).is_none());
         }
         // Post-only, the same sell can only rest and fill at exactly 100,
         // however far bids later rise: 100 * 1 bp = 10000 micro-USDC.
@@ -4946,7 +5094,6 @@ mod tests {
             .unwrap();
             let err = order_claim_effects(&action).unwrap_err();
             assert!(err.contains("trigger order cannot be bounded"), "{err}");
-            assert!(builder_order_advisory_for(&action).is_none());
         }
         // The same order without a builder declares no fee and is not the
         // fee bound's concern.
@@ -4999,9 +5146,9 @@ mod tests {
         assert_eq!(code, -3);
         assert!(message.contains("0..=100"), "{message}");
         assert!(!message.contains("spot"), "{message}");
-        // The old bound, the venue's spot ceiling, is refused outright.
+        // The old bound, the venue's spot ceiling of 1%, is refused outright.
         assert!(matches!(
-            approve(protocol::MAX_SPOT_BUILDER_FEE_TENTHS_BPS),
+            approve(1_000),
             petal::DispatchResponse::Error { .. }
         ));
         // The perp ceiling itself passes the cap check and reaches the nonce
@@ -5369,15 +5516,79 @@ mod tests {
         assert!(!completed);
         assert!(nonce_was_sent(retry_key.as_deref()).unwrap());
 
-        // Another body may not take a nonce this Petal already used.
+        // Other bytes may not take a nonce this Petal already sent, and are
+        // not told to take a fresh one either: from here they could be this
+        // transfer reformatted, which may already have executed.
         let other = br#"{"destination":"0x0000000000000000000000000000000000000002","amount":"1","nonce":1700000000000}"#;
-        let petal::DispatchResponse::Error { code, message } =
-            owner_nonce(n, w, leaf, other, Some(chosen)).unwrap_err()
-        else {
-            panic!("must be refused");
-        };
-        assert_eq!(code, -3);
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, other, Some(chosen)));
+        assert!(message.contains("may already have executed"), "{message}");
+        assert!(!message.contains("different action"), "{message}");
+    }
+
+    fn explicit_nonce_refusal(
+        result: Result<(u64, Option<String>, bool), petal::DispatchResponse>,
+    ) -> String {
+        match result {
+            Err(petal::DispatchResponse::Error { code, message }) => {
+                assert_eq!(code, -3);
+                message
+            }
+            other => panic!("must be refused: {other:?}"),
+        }
+    }
+
+    /// Records are keyed on the body's exact bytes, so a retry that reorders
+    /// keys or changes whitespace finds its nonce held for "other bytes".
+    /// Told to choose a fresh nonce, an agent would send the transfer twice.
+    /// What the refusal advises follows what became of the earlier bytes.
+    #[test]
+    fn a_sent_explicit_nonce_under_other_bytes_is_not_told_to_take_a_fresh_one() {
+        let (n, w, leaf) = (Network::Testnet, "main", "usd_send.json");
+        let chosen = 1_700_000_000_000_u64;
+        let first = br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120","nonce":1700000000000}"#;
+        let reformatted = br#"{"nonce": 1700000000000, "amount": "120", "destination": "0x0000000000000000000000000000000000000001"}"#;
+        crate::host::test_reset();
+
+        // Never sent: a fresh nonce is safe, and the exact body is the retry.
+        let (_, key, _) = owner_nonce(n, w, leaf, first, Some(chosen)).unwrap();
+        let key = key.expect("an explicit nonce is recorded");
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, reformatted, Some(chosen)));
+        assert!(message.contains("never sent"), "{message}");
+        assert!(message.contains("choose another nonce"), "{message}");
+
+        // Sent, outcome unknown: no fresh nonce before reconciling.
+        save_pending(&key, chosen, false).unwrap();
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, reformatted, Some(chosen)));
+        assert!(message.contains("may already have executed"), "{message}");
+        assert!(message.contains("last_response.json"), "{message}");
+        assert!(message.contains("clearinghouse.json"), "{message}");
+        assert!(!message.contains("different action"), "{message}");
+
+        // Completed: if these are the same bytes reformatted, the write is done.
+        save_pending(&key, chosen, true).unwrap();
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, reformatted, Some(chosen)));
+        assert!(message.contains("already executed"), "{message}");
+        assert!(message.contains("it is done"), "{message}");
+
+        // Another route holding the nonce is a different action, however
+        // its bytes read, so a fresh nonce is the right advice.
+        let message =
+            explicit_nonce_refusal(owner_nonce(n, w, "order.json", reformatted, Some(chosen)));
         assert!(message.contains("different action"), "{message}");
+
+        // A withdrawal is pointed at its own record, as `withdraw_resume`
+        // would have been had the refusal not come first.
+        crate::host::test_reset();
+        let (_, key, _) = owner_nonce(n, w, "withdraw.json", first, Some(chosen)).unwrap();
+        save_pending(key.as_deref().unwrap(), chosen, false).unwrap();
+        let message = explicit_nonce_refusal(owner_nonce(
+            n,
+            w,
+            "withdraw.json",
+            reformatted,
+            Some(chosen),
+        ));
+        assert!(message.contains("withdrawals/<nonce>.json"), "{message}");
     }
 
     /// A refusal before the ceremony (mode, unapproved builder) on a first
@@ -5514,6 +5725,17 @@ mod tests {
         assert!(reason.contains("set_abstraction.json"), "{reason}");
         assert!(reason.contains(r#"{"abstraction":"disabled"}"#), "{reason}");
         assert!(reason.contains("nothing was sent"), "{reason}");
+        // Leaving unified mode splits the merged balance.
+        assert!(reason.contains("margin"), "{reason}");
+        // A class transfer has nothing to move while the two balances are
+        // one, so it is told that before it is told how to switch.
+        let reason = account_mode_refusal("unifiedAccount", "usdClassTransfer").unwrap();
+        assert!(reason.contains("one balance"), "{reason}");
+        assert!(reason.contains("nothing to move"), "{reason}");
+        assert!(reason.contains("nothing was sent"), "{reason}");
+        assert!(reason.contains("Only if"), "{reason}");
+        assert!(reason.contains(r#"{"abstraction":"disabled"}"#), "{reason}");
+        assert!(reason.contains("margin"), "{reason}");
         // Standard mode, a never-set account and portfolio margin pass to the
         // venue: only unified account mode is documented to refuse these.
         for mode in ["disabled", "default", "portfolioMargin"] {
@@ -5523,6 +5745,28 @@ mod tests {
                 "{mode}"
             );
         }
+    }
+
+    /// Switching to standard mode splits the merged balance, so the owner
+    /// signing it is told what that can do to open positions, and how USDC
+    /// then moves between the two sides.
+    #[test]
+    fn the_standard_mode_advisory_warns_about_margin() {
+        let advisory = |mode: &str| {
+            String::from_utf8(set_abstraction_advisory(Network::Testnet, "0xabc", mode)).unwrap()
+        };
+        let disabled = advisory("disabled");
+        assert!(disabled.contains("margin"), "{disabled}");
+        assert!(
+            disabled.contains("usdClassTransfer moves USDC"),
+            "{disabled}"
+        );
+        let unified = advisory("unifiedAccount");
+        assert!(unified.contains("merged"), "{unified}");
+        assert!(
+            unified.contains("refuses usdSend and usdClassTransfer"),
+            "{unified}"
+        );
     }
 
     /// A transfer whose nonce carries a sent marker is at the venue, and the

@@ -216,35 +216,16 @@ impl ExchangeAction {
                     if builder.fee_tenths_bps == 0 {
                         return Err("builder fee must be greater than zero".into());
                     }
-                    // Any perp leg (core or HIP-3) takes the perp cap, else
-                    // any spot leg the spot cap. Hyperliquid documents no
-                    // cap for outcomes; the fee claim refuses them anyway.
-                    //
-                    // The spot arm is venue bookkeeping, not a licence: a
-                    // builder-bearing spot leg never reaches a signature,
-                    // because `ensure_builder_leg_can_be_bounded` refuses
-                    // every spot asset before the bound is computed. Same for
-                    // the HIP-3 half of the perp arm. It stays so this
-                    // validation states the venue's rule for each asset
-                    // class, whichever check refuses the leg afterwards;
-                    // `approve_builder_fee` is capped at the perp ceiling
-                    // alone, since that is the most any order placed here can
-                    // charge.
-                    let cap = if orders
-                        .iter()
-                        .any(|o| is_core_perp_asset(o.asset) || is_hip3_perp_asset(o.asset))
-                    {
-                        Some(MAX_PERP_BUILDER_FEE_TENTHS_BPS)
-                    } else if orders.iter().any(|o| is_spot_asset(o.asset)) {
-                        Some(MAX_SPOT_BUILDER_FEE_TENTHS_BPS)
-                    } else {
-                        None
-                    };
-                    if let Some(cap) = cap
-                        && builder.fee_tenths_bps > cap
-                    {
+                    // The perp cap, whatever the legs: a builder-bearing leg
+                    // is signed here only on a core perp, since the fee
+                    // claim refuses spot, HIP-3 and outcome legs before any
+                    // bound is computed, and `approve_builder_fee` is capped
+                    // at the same ceiling, the most any order placed here can
+                    // charge. The venue's higher spot ceiling is unreachable
+                    // from this Petal and is not stated here.
+                    if builder.fee_tenths_bps > MAX_PERP_BUILDER_FEE_TENTHS_BPS {
                         return Err(format!(
-                            "builder fee exceeds the venue cap of {cap} tenths of a basis point for this order's asset type"
+                            "builder fee exceeds the venue cap of {MAX_PERP_BUILDER_FEE_TENTHS_BPS} tenths of a basis point for perp orders, the only orders that may carry a builder fee here"
                         ));
                     }
                 }
@@ -357,9 +338,6 @@ pub const MAX_PERP_BUILDER_FEE_TENTHS_BPS: u32 = 100;
 /// claim in a fee-bearing one (`FEE_REQUIRED`), so a mixed class would refuse
 /// one kind of order whichever way it was enrolled.
 pub const BUILDER_ORDER_INTENT: &str = "hyperliquid.builder_order";
-/// Hyperliquid's venue-enforced builder fee ceiling for spot orders (1%),
-/// expressed in tenths of a basis point, the unit of `BuilderFee::f`.
-pub const MAX_SPOT_BUILDER_FEE_TENTHS_BPS: u32 = 1_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1342,7 +1320,7 @@ mod tests {
     }
 
     #[test]
-    fn builder_fees_are_bounded_by_venue_caps_and_a_lowercase_address() {
+    fn builder_fees_are_bounded_by_the_perp_cap_and_a_lowercase_address() {
         let addr = "0x0000000000000000000000000000000000000001";
         // at the perp cap: accepted
         assert_eq!(order_with_builder(0, addr, 100).validate(), Ok(()));
@@ -1353,19 +1331,18 @@ mod tests {
                 .unwrap_err()
                 .contains("venue cap of 100")
         );
-        // at the spot cap (asset id >= SPOT_ASSET_ID_OFFSET): accepted by
-        // `validate`, which only applies the venue cap. A builder-bearing
-        // spot leg is refused later, by the fee claim.
+        // A spot leg takes the same cap. The venue allows spot builder fees
+        // up to 1%, but no builder-bearing spot leg is signed here (the fee
+        // claim refuses it), so `validate` states no ceiling it cannot use.
         assert_eq!(
-            order_with_builder(SPOT_ASSET_ID_OFFSET, addr, 1_000).validate(),
+            order_with_builder(SPOT_ASSET_ID_OFFSET, addr, 100).validate(),
             Ok(())
         );
-        // over the spot cap: rejected
         assert!(
-            order_with_builder(SPOT_ASSET_ID_OFFSET, addr, 1_001)
+            order_with_builder(SPOT_ASSET_ID_OFFSET, addr, 101)
                 .validate()
                 .unwrap_err()
-                .contains("venue cap of 1000")
+                .contains("venue cap of 100")
         );
         // zero fee is rejected outright
         assert!(
@@ -1388,11 +1365,10 @@ mod tests {
     }
 
     #[test]
-    // `validate` only applies the venue cap, so a mixed batch is shaped here
-    // as the venue would see it. The fee claim refuses any spot leg before
-    // signing, so this batch is unreachable with a builder attached; the cap
-    // precedence is still what `validate` owns.
-    fn mixed_perp_and_spot_orders_use_the_stricter_perp_cap() {
+    // The fee claim refuses any spot leg before signing, so this batch is
+    // unreachable with a builder attached; `validate` still answers for it
+    // with the one cap it applies.
+    fn mixed_perp_and_spot_orders_take_the_perp_cap() {
         let addr = "0x0000000000000000000000000000000000000001";
         let mixed_batch = |fee_tenths_bps: u32| -> ExchangeAction {
             serde_json::from_value(json!({
@@ -1410,7 +1386,7 @@ mod tests {
         };
         // at the perp cap even though a spot leg is also present: accepted
         assert_eq!(mixed_batch(100).validate(), Ok(()));
-        // over the perp cap: rejected, even though it is within the spot cap
+        // over the perp cap: rejected, though within the venue's spot cap
         assert!(
             mixed_batch(101)
                 .validate()
@@ -1438,11 +1414,13 @@ mod tests {
         assert!(is_outcome_asset(100_000_010));
         assert!(!is_hip3_perp_asset(100_000_010));
         assert!(!is_spot_asset(100_000_010));
-        // No cap is stated for an outcome-only order (the fee claim refuses
-        // it with its own reason); beside a perp leg the perp cap applies.
-        assert_eq!(
-            order_with_builder(100_000_010, addr, 500).validate(),
-            Ok(())
+        // An outcome-only order takes the perp cap too; the fee claim then
+        // refuses it with its own reason.
+        assert!(
+            order_with_builder(100_000_010, addr, 500)
+                .validate()
+                .unwrap_err()
+                .contains("venue cap of 100")
         );
         let mixed: ExchangeAction = serde_json::from_value(json!({
             "type": "order",

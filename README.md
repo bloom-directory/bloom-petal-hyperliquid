@@ -93,6 +93,10 @@ account mode (`unifiedAccount`), which merges spot and perp USDC and makes the
 venue refuse `usd_send.json` and `usd_class_transfer.json` with "Action
 disabled when unified account is active"; `{"abstraction": "disabled"}`
 restores standard mode, which those routes and a builder's own account need.
+In unified mode `usd_class_transfer.json` has nothing to move, since the two
+balances are one, and the refusal says so; leaving the mode splits them, which
+can reduce the margin behind open perp positions, and the advisory the owner
+signs says that.
 Once this Petal knows the account's address — it is recovered from the first
 owner signature made through it, since Bloom hands the route only the wallet
 name and account number — `usd_send.json` and `usd_class_transfer.json` read

@@ -68,39 +68,25 @@ const fn checked_embedded_builder_address(value: Option<&str>) -> Option<&str> {
     Some(address)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BuilderAddressSource {
-    ReleaseDefault,
-    Unconfigured,
-}
-
+/// What `settings/status.json` shows: whether this release embeds a default
+/// builder, and which. The only other source of a builder address is the
+/// caller's own `builder` field.
 #[derive(Debug, Serialize)]
 pub struct BuilderAddressStatus {
     pub configured: bool,
-    pub source: BuilderAddressSource,
     pub address: Option<String>,
 }
 
-/// Resolves the default builder address `approve_builder_fee.json` falls back
-/// to when the caller omits `builder`: this release's embedded default, else
-/// none. A caller that wants any other builder passes `builder` explicitly.
-fn resolve_default(release_default: Option<&str>) -> Option<(String, BuilderAddressSource)> {
-    release_default.map(|address| (address.to_owned(), BuilderAddressSource::ReleaseDefault))
-}
-
 /// Resolves the builder address an `approve_builder_fee.json` call should
-/// use: the caller's explicit value first, else the resolved default, else
-/// an error naming what is missing.
+/// use: the caller's explicit value first, else this release's embedded
+/// default, else an error naming what is missing.
 pub fn resolve_builder_address(
     explicit: Option<&str>,
     release_default: Option<&str>,
 ) -> Result<String, String> {
-    if let Some(address) = explicit {
-        return Ok(address.to_owned());
-    }
-    resolve_default(release_default)
-        .map(|(address, _)| address)
+    explicit
+        .or(release_default)
+        .map(str::to_owned)
         .ok_or_else(|| "builder address is required; no default builder is configured".into())
 }
 
@@ -111,17 +97,9 @@ pub fn resolve_default_builder_address(explicit: Option<&str>) -> Result<String,
 }
 
 fn builder_address_status(release_default: Option<&str>) -> BuilderAddressStatus {
-    match resolve_default(release_default) {
-        Some((address, source)) => BuilderAddressStatus {
-            configured: true,
-            source,
-            address: Some(address),
-        },
-        None => BuilderAddressStatus {
-            configured: false,
-            source: BuilderAddressSource::Unconfigured,
-            address: None,
-        },
+    BuilderAddressStatus {
+        configured: release_default.is_some(),
+        address: release_default.map(str::to_owned),
     }
 }
 
@@ -214,16 +192,14 @@ mod tests {
     }
 
     #[test]
-    fn status_reports_the_resolved_source_and_address() {
+    fn status_reports_whether_a_release_default_is_configured() {
         let unconfigured = builder_address_status(None);
         assert!(!unconfigured.configured);
-        assert_eq!(unconfigured.source, BuilderAddressSource::Unconfigured);
         assert_eq!(unconfigured.address, None);
 
         let release_default =
             builder_address_status(Some("0x0000000000000000000000000000000000000002"));
         assert!(release_default.configured);
-        assert_eq!(release_default.source, BuilderAddressSource::ReleaseDefault);
         assert_eq!(
             release_default.address,
             Some("0x0000000000000000000000000000000000000002".into())
