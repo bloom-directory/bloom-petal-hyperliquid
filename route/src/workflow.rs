@@ -5,6 +5,7 @@ use sha2::Sha256;
 use sha3::Digest;
 
 use crate::protocol::{self, ExchangeAction, Network, SignSubmit};
+use crate::settings;
 use petal::{
     Ctx, DispatchResponse, HostStatus, HttpRequest, PayloadSignRequest, SdkError, SignOutcome,
     SignSelector,
@@ -41,6 +42,7 @@ impl ClaimEffects {
             declared_fee: json!({"kind": "none"}),
         }
     }
+
     /// A withdrawal debits the gross amount from the Hyperliquid account and
     /// settles on the destination chain (Arbitrum). The Broker catalogues petal
     /// operation classes with a `none` fee asset, so the claim itself cannot
@@ -59,6 +61,181 @@ impl ClaimEffects {
             declared_fee: json!({"kind": "none"}),
         }
     }
+
+    /// An order that carries a per-order builder fee pays it to a third-party
+    /// address the caller chose, so it is a real economic effect the owner's
+    /// approval ceremony must see rather than `{"kind":"none"}`. Broker's
+    /// `DeclaredFee` is a closed schema (`{"kind":"none"}` or
+    /// `{"kind":"fee","chain","asset","amount"}`, `amount` a plain integer
+    /// string) with no field for the fee's recipient, so the builder address
+    /// itself cannot be carried here — only what will be charged. The
+    /// recipient and rate are committed in the signed order payload, and
+    /// what shows them to the owner is that payload's
+    /// `bloom.message.review.v1` envelope, which Broker checks against the
+    /// exact preimage hash before rendering. Not this Petal's advisory
+    /// prose, which is asserted rather than checked and is not delivered at
+    /// the pinned revisions.
+    fn builder_order_fee(fee_micros: u64) -> Self {
+        Self {
+            declared_debits: Vec::new(),
+            declared_destinations: Vec::new(),
+            declared_fee: json!({
+                "kind": "fee",
+                "chain": "hyperliquid",
+                "asset": "usdc",
+                "amount": fee_micros.to_string(),
+            }),
+        }
+    }
+}
+
+/// Computes the claim effect for an owner- or session-signed order action,
+/// naming the builder's fee exactly when the order carries one so it is never
+/// signed under `ClaimEffects::none()`. The declared amount is an upper bound
+/// (rounded up) on `notional * fee_tenths_bps`, from prices the request itself
+/// fixes, so nothing fetched before signing can go stale:
+///
+/// - A buy fills at or below its limit, so its limit bounds it.
+/// - A sell crossing the book fills at the resting bid, which no order price
+///   caps from above, so a builder-bearing sell must be post-only (`Alo`):
+///   the venue refuses it rather than let it cross, and as a maker it fills
+///   at exactly its limit.
+/// - A trigger order fills at the market once triggered, so it is refused.
+/// - Hyperliquid collects the builder fee in the market's quote or collateral
+///   asset, and the claim declares USDC, so only core perps are accepted.
+///   Spot pairs are refused whichever token quotes them, and so are HIP-3
+///   perps and outcomes. Broker bounds the same order from the signed bytes
+///   and cannot read a spot pair's quote token from them, so a spot leg
+///   accepted here would be signed and then denied at the claim.
+///
+/// Every other leg counts, reduce-only included. The venue computes and
+/// deducts the exact fee.
+fn order_claim_effects(action: &ExchangeAction) -> Result<ClaimEffects, String> {
+    builder_order_bound(action).map(claim_effects_for_bound)
+}
+
+/// The builder an order pays and the USDC bound this Petal declares for its
+/// fee; `None` for an order that carries no builder. Every market and shape
+/// refusal of a builder-bearing leg comes from here, and the owner path
+/// computes it once for both the claim and the ceremony advisory, so the
+/// bound the owner sees is the one the declared fee was computed from.
+fn builder_order_bound(
+    action: &ExchangeAction,
+) -> Result<Option<(&protocol::BuilderFee, u64)>, String> {
+    let ExchangeAction::Order {
+        orders,
+        builder: Some(builder),
+        ..
+    } = action
+    else {
+        return Ok(None);
+    };
+    protocol::parse_address(&builder.address)?;
+    let fee_micros = builder_fee_upper_bound_micros(orders, builder.fee_tenths_bps)?;
+    Ok(Some((builder, fee_micros)))
+}
+
+fn claim_effects_for_bound(bound: Option<(&protocol::BuilderFee, u64)>) -> ClaimEffects {
+    match bound {
+        Some((_, fee_micros)) => ClaimEffects::builder_order_fee(fee_micros),
+        None => ClaimEffects::none(),
+    }
+}
+
+/// Refuses a builder-bearing leg this Petal cannot bound in USDC.
+///
+/// Core perps only. Broker computes its own bound from the signed order and
+/// refuses anything else, because it cannot read a spot pair's quote token
+/// from the order, so accepting a USDC-quoted spot sell here would sign an
+/// order the Broker then denies.
+fn ensure_builder_leg_can_be_bounded(order: &protocol::OrderWire) -> Result<(), String> {
+    if protocol::is_hip3_perp_asset(order.asset) {
+        return Err(format!(
+            "asset {} is a builder-deployed (HIP-3) perp; Hyperliquid collects its builder fee in that dex's collateral asset, which is not always USDC and which this Petal does not look up, so builder fees are accepted only on core perps",
+            order.asset
+        ));
+    }
+    if protocol::is_outcome_asset(order.asset) {
+        return Err(format!(
+            "asset {} is an outcome market; this Petal does not bound builder fees on outcomes, so builder fees are accepted only on core perps",
+            order.asset
+        ));
+    }
+    if protocol::is_spot_asset(order.asset) {
+        return Err(format!(
+            "asset {} is a spot pair; Hyperliquid collects its builder fee in the pair's quote token, which cannot be read from the signed order, so builder fees are accepted only on core perps",
+            order.asset
+        ));
+    }
+    Ok(())
+}
+
+fn builder_fee_upper_bound_micros(
+    orders: &[protocol::OrderWire],
+    fee_tenths_bps: u32,
+) -> Result<u64, String> {
+    for o in orders {
+        ensure_builder_leg_can_be_bounded(o)?;
+    }
+    let mut fee_micros = 0_u64;
+    for o in orders {
+        let Some(limit_type) = &o.order_type.limit else {
+            return Err(
+                "a builder-bearing trigger order cannot be bounded: a stop or take-profit fills at the market once triggered, so its builder fee cannot be declared in advance; submit it without a builder or as a limit order".into(),
+            );
+        };
+        if !o.is_buy && !matches!(limit_type.tif, protocol::TimeInForce::Alo) {
+            return Err(
+                "a builder-bearing sell must be post-only (tif \"Alo\"): a sell that crosses the book fills at the resting bid, which nothing in the order caps, so its builder fee cannot be bounded; a post-only sell fills at exactly its limit".into(),
+            );
+        }
+        let leg_fee = exact_builder_fee_micros(&o.price, &o.size, fee_tenths_bps)?;
+        fee_micros = fee_micros
+            .checked_add(leg_fee)
+            .ok_or("builder fee exceeds the supported USDC amount")?;
+    }
+    Ok(fee_micros)
+}
+
+/// Round each leg upward in micro-USDC using the signed decimal bytes.
+/// Floating-point rounding can erase a fraction above an integer, and
+/// saturating a large fee silently understates the amount being authorized.
+fn exact_builder_fee_micros(price: &str, size: &str, rate: u32) -> Result<u64, String> {
+    use alloy_primitives::U256;
+
+    let decimal = |raw: &str| -> Result<(U256, usize), String> {
+        let fraction = raw.split_once('.').map_or(0, |(_, value)| value.len());
+        let mantissa = raw
+            .replace('.', "")
+            .parse::<U256>()
+            .map_err(|_| "order price and size exceed the supported decimal range")?;
+        Ok((mantissa, fraction))
+    };
+    let (price, price_scale) = decimal(price)?;
+    let (size, size_scale) = decimal(size)?;
+    let overflow = "builder fee exceeds the supported USDC amount";
+    // 1 USDC = 10^6 micros; one tenth-basis-point = 1/10^5.
+    let numerator = price
+        .checked_mul(size)
+        .and_then(|value| value.checked_mul(U256::from(rate)))
+        .and_then(|value| value.checked_mul(U256::from(10)))
+        .ok_or(overflow)?;
+    let denominator = U256::from(10)
+        .checked_pow(U256::from(price_scale + size_scale))
+        .ok_or(overflow)?;
+    let mut bound = numerator / denominator;
+    if numerator % denominator != U256::ZERO {
+        bound = bound.checked_add(U256::from(1)).ok_or(overflow)?;
+    }
+    bound.try_into().map_err(|_| overflow.into())
+}
+
+/// The ceremony advisory for an order whose builder bound was accepted, so
+/// the owner sees the recipient and the rate rather than only an opaque hash.
+fn builder_order_advisory_for(bound: Option<(&protocol::BuilderFee, u64)>) -> Option<Vec<u8>> {
+    bound.map(|(builder, fee_micros)| {
+        builder_order_advisory(&builder.address, builder.fee_tenths_bps, fee_micros)
+    })
 }
 
 fn ok_write() -> DispatchResponse {
@@ -95,7 +272,7 @@ fn save_json(
     secret: bool,
 ) -> Result<(), DispatchResponse> {
     let b = serde_json::to_vec(v).map_err(|e| backend(e.to_string()))?;
-    petal::sdk::store_put(&key, &b, secret).map_err(|e| backend(e.message()))
+    crate::host::store_put(&key, &b, secret).map_err(|e| backend(e.message()))
 }
 fn save_json_new(
     key: String,
@@ -103,10 +280,10 @@ fn save_json_new(
     secret: bool,
 ) -> Result<(), DispatchResponse> {
     let b = serde_json::to_vec(v).map_err(|e| backend(e.to_string()))?;
-    petal::sdk::store_put_new(&key, &b, secret).map_err(|e| backend(e.message()))
+    crate::host::store_put_new(&key, &b, secret).map_err(|e| backend(e.message()))
 }
 fn load_bytes_result(key: &str) -> Result<Option<Vec<u8>>, SdkError> {
-    match petal::sdk::store_get(key, MAX_BODY) {
+    match crate::host::store_get(key, MAX_BODY) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(SdkError::Host(HostStatus::NotFound)) => Ok(None),
         Err(e) => Err(e),
@@ -309,9 +486,10 @@ fn last_response_key(n: Network, w: &str) -> String {
     ])
 }
 
-/// Created before the first send and never rewritten or removed. The nonce
-/// record is rewritten whole by concurrent approval writes, so its own
-/// `submitted` field can be reset by a stale writer; this marker cannot.
+/// Created before the first send and never rewritten; it goes only with its
+/// record, through `discard_pending`. The nonce record is rewritten whole by
+/// concurrent approval writes, so its own `submitted` field can be reset by a
+/// stale writer; this marker cannot.
 fn sent_marker_key(key: &str) -> String {
     format!("{}.sent.json", key.trim_end_matches(".json"))
 }
@@ -344,6 +522,127 @@ fn submitted_record(existing: Option<PendingNonce>, nonce: u64, completed: bool)
         completed,
         submitted: Some(true),
     }
+}
+
+/// Whether the nonce under `key` may have been sent to Hyperliquid: by the
+/// marker `save_pending` creates before the first send and never removes, or
+/// by a record that does not say it was never sent. A record written before
+/// `submitted` existed says nothing about a send, and a record marked
+/// submitted whose marker is missing was sent; both are possibly sent, and
+/// every pre-send check yields to that, so the retry resends the nonce and
+/// the venue settles it rather than being told nothing was sent.
+fn nonce_was_sent(key: Option<&str>) -> Result<bool, DispatchResponse> {
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    if load_bytes(&sent_marker_key(key))?.is_some() {
+        return Ok(true);
+    }
+    Ok(load_json::<PendingNonce>(key.to_owned())?
+        .is_some_and(|record| record.submitted != Some(false)))
+}
+
+/// Forget a nonce record, so the next `owner_nonce` for the same body
+/// reserves a fresh nonce.
+///
+/// Two callers only. An action whose effect is idempotent and readable back —
+/// a mode switch, a fee-cap approval — once `/info` has shown that the effect
+/// the record claims is not in force; a fresh nonce for such an action cannot
+/// duplicate anything. And `release_unsent`, for a reservation refused before
+/// any ceremony, which no venue state hangs on. An order that may have been
+/// sent never comes here: a fresh nonce could duplicate it, so it resends on
+/// the nonce it has.
+///
+/// Nor does a contradicted record whose body names its nonce. The nonce index
+/// still holds that nonce for that body, so with the record gone a retry of
+/// the same body would reserve the consumed nonce again and stage a ceremony
+/// the venue must refuse. Kept, the record keeps answering the retry with
+/// `contradicted_explicit_nonce` until the body changes its nonce.
+fn discard_pending(key: &str) -> Result<(), DispatchResponse> {
+    for key in [key.to_owned(), sent_marker_key(key)] {
+        match crate::host::store_del(&key) {
+            Ok(()) | Err(SdkError::Host(HostStatus::NotFound)) => {}
+            Err(e) => return Err(backend(e.message())),
+        }
+    }
+    Ok(())
+}
+
+/// Forget a reservation refused on its first attempt, before any ceremony.
+///
+/// The reservation is a millisecond timestamp. The refusals that come here
+/// are ones the owner must act on first — switch the account's mode, approve
+/// the builder — perhaps hours or days later; a retry of the same body would
+/// then stage a ceremony for a nonce the venue no longer accepts, and the
+/// send would mark that dead nonce sent, after which every retry resends it.
+/// The reservation's entry in the wallet's nonce index goes with it, so a
+/// corrected body may reuse an explicit nonce that was never sent.
+///
+/// Nothing is released once a ceremony has been staged for the record (it
+/// then carries an action id: the owner's tap is in flight, and the
+/// approval's own expiry bounds how stale the timestamp can get) or once
+/// `nonce_was_sent` says the nonce may have been: a record written before
+/// `submitted` existed is possibly sent, and releasing it would tell the
+/// retry that nothing was.
+///
+/// The index entry goes only when it is this record's, which an entry that
+/// names its route and body says. A bare digest predates the route and may
+/// be another route's reservation of the same bytes; it stays, so other
+/// bytes under that nonce are told it belongs to another action.
+fn release_unsent(n: Network, w: &str, key: Option<&str>) -> Result<(), DispatchResponse> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    if nonce_was_sent(Some(key))? {
+        return Ok(());
+    }
+    let Some(record) = load_json::<PendingNonce>(key.to_owned())? else {
+        return Ok(());
+    };
+    if record.action_id.is_some() {
+        return Ok(());
+    }
+    discard_pending(key)?;
+    let index_entry = format!("{}/{}.json", nonce_index_prefix(n, w), record.nonce);
+    let points_here = match load_json::<NonceIndexEntry>(index_entry.clone())? {
+        Some(NonceIndexEntry::Routed { digest, leaf }) => {
+            owner_nonce_key_for_digest(n, w, &leaf, &digest) == key
+        }
+        Some(NonceIndexEntry::Digest(_)) | None => false,
+    };
+    if !points_here {
+        return Ok(());
+    }
+    match crate::host::store_del(&index_entry) {
+        Ok(()) | Err(SdkError::Host(HostStatus::NotFound)) => Ok(()),
+        Err(e) => Err(backend(e.message())),
+    }
+}
+
+/// A refusal before any ceremony: release what the first attempt reserved,
+/// then answer with the refusal. A store failure while releasing is the
+/// answer instead, since the refusal's "nothing was sent" would then hide a
+/// reservation that is still held.
+fn refused_before_ceremony(
+    n: Network,
+    w: &str,
+    key: Option<&str>,
+    refusal: DispatchResponse,
+) -> DispatchResponse {
+    match release_unsent(n, w, key) {
+        Ok(()) => refusal,
+        Err(e) => e,
+    }
+}
+
+/// An explicit nonce the venue has consumed cannot be signed again, and the
+/// body names it, so the retry cannot quietly go out under another. The
+/// record and its sent marker stay, so the same body keeps getting this
+/// answer rather than a ceremony for the consumed nonce.
+fn contradicted_explicit_nonce(nonce: u64, effect: &str) -> DispatchResponse {
+    invalid(format!(
+        "nonce {nonce} was already sent for this body, and Hyperliquid shows the {effect} it asked for is not in force; a retry is a new action and needs a fresh nonce, so omit nonce or choose another"
+    ))
 }
 
 struct OwnerApproval<'a> {
@@ -404,6 +703,40 @@ fn owner_sign_or_approval(
     }
 }
 
+/// The public owner address last recovered from one of this wallet's owner
+/// signatures. Kept so a check that needs it, the builder-approval precheck,
+/// can run before the next ceremony instead of only after it; the
+/// authoritative check on the freshly recovered signer still runs after.
+fn owner_address_key(w: &str) -> String {
+    state_key(&["owner-address", w])
+}
+
+fn cached_owner_address(w: &str) -> Option<String> {
+    load_json::<String>(owner_address_key(w)).ok().flatten()
+}
+
+fn remember_owner_address(w: &str, address: &str) {
+    // Best effort: a failed write only costs a wasted ceremony on a later
+    // call, never correctness, because the post-signature check still runs.
+    let _ = save_json(owner_address_key(w), &address.to_owned(), false);
+}
+
+/// A builder fee is approved, checked and declared for the signing account:
+/// `maxBuilderFee` is read for the owner, and the claim names the fee as the
+/// owner's debit. An order placed for a vault or subaccount trades on that
+/// account instead, so the check would pass on the wrong account and the
+/// venue would refuse after the ceremony. Refuse the pair until the vault's
+/// own approval can be read and declared.
+fn validate_owner_target(req: &SignSubmit) -> Result<(), String> {
+    if req.vault_address.is_some() && req.action.carries_builder() {
+        return Err(
+            "a builder fee cannot be combined with vaultAddress: the fee is approved, checked and declared for the signing wallet, not the vault that would trade; omit builder or vaultAddress"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub fn owner_action_write(
     ctx: &Ctx,
     n: Network,
@@ -418,6 +751,17 @@ pub fn owner_action_write(
     if let Err(error) = req.action.validate_owner_review() {
         return invalid(error);
     }
+    if let Err(error) = validate_owner_target(&req) {
+        return invalid(error);
+    }
+    // The claim (and with it every market and bound refusal) comes before the
+    // nonce and the ceremony, so an order this Petal will refuse anyway
+    // neither reserves a nonce nor sends the owner to approve its builder.
+    let bound = match builder_order_bound(&req.action) {
+        Ok(bound) => bound,
+        Err(e) => return invalid(e),
+    };
+    let effects = claim_effects_for_bound(bound);
     let (nonce, pending_nonce_key, completed) = match owner_nonce(n, &w, operation, body, req.nonce)
     {
         Ok(x) => x,
@@ -438,6 +782,27 @@ pub fn owner_action_write(
             Ok(h) => h,
             Err(e) => return invalid(e),
         };
+    // A retry of an order that was already sent resends it on the same
+    // nonce, which Hyperliquid executes at most once. The cap checks below
+    // are preflight for a first send only: run on a resend they would refuse
+    // with "nothing was sent" or "approve first" after something may have
+    // been sent, and an agent acting on that could place the order again
+    // with a new `c`, opening a duplicate position.
+    let sent = match nonce_was_sent(pending_nonce_key.as_deref()) {
+        Ok(sent) => sent,
+        Err(e) => return e,
+    };
+    let check_builder_cap = req.action.carries_builder() && !sent;
+    // Refuse an unapproved builder before the ceremony whenever the owner
+    // address is already known from an earlier signature, so the owner is
+    // not asked for a passkey tap the venue would then make pointless. The
+    // authoritative check on the recovered signer still runs below.
+    if check_builder_cap
+        && let Some(owner_address) = cached_owner_address(&w)
+        && let Err(e) = ensure_builder_fee_is_approved(n, &owner_address, &req.action)
+    {
+        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
+    }
     let sig = match owner_sign_or_approval(
         ctx,
         &w,
@@ -447,13 +812,23 @@ pub fn owner_action_write(
             pending_nonce_key: pending_nonce_key.as_deref(),
             nonce,
             kind: "exchange",
-            advisory: None,
-            effects: ClaimEffects::none(),
+            advisory: builder_order_advisory_for(bound),
+            effects,
         },
     ) {
         Ok(sig) => sig,
         Err(response) => return response,
     };
+    let owner_address = match protocol::recover_signer_from_json(&payload.hash, &sig) {
+        Ok(address) => address,
+        Err(e) => return backend(e),
+    };
+    remember_owner_address(&w, &owner_address);
+    if check_builder_cap
+        && let Err(e) = ensure_builder_fee_is_approved(n, &owner_address, &req.action)
+    {
+        return e;
+    }
     if let Some(key) = pending_nonce_key.as_ref()
         && let Err(e) = save_pending(key, nonce, false)
     {
@@ -478,7 +853,19 @@ pub fn owner_action_write(
 }
 
 fn owner_nonce_key(n: Network, w: &str, leaf: &str, body: &[u8]) -> String {
-    let digest = sha3::Keccak256::digest(body);
+    owner_nonce_key_for_digest(n, w, leaf, &body_digest(body))
+}
+
+/// The Keccak digest of a body's exact bytes, as hex: what a pending record
+/// is keyed on and what the wallet's nonce index stores against each nonce.
+fn body_digest(body: &[u8]) -> String {
+    hex::encode(sha3::Keccak256::digest(body))
+}
+
+/// The pending record for the body with `digest`, as `owner_nonce_key`
+/// computes it from the body itself; `reserve_explicit_nonce` reaches a
+/// record from the digest the nonce index holds.
+fn owner_nonce_key_for_digest(n: Network, w: &str, leaf: &str, digest: &str) -> String {
     state_key(&[
         "exchange",
         "pending",
@@ -489,7 +876,7 @@ fn owner_nonce_key(n: Network, w: &str, leaf: &str, body: &[u8]) -> String {
         },
         w,
         leaf,
-        &hex::encode(digest),
+        digest,
         "nonce.json",
     ])
 }
@@ -501,31 +888,32 @@ fn owner_nonce(
     body: &[u8],
     explicit: Option<u64>,
 ) -> Result<(u64, Option<String>, bool), DispatchResponse> {
-    if let Some(nonce) = explicit {
-        return Ok((nonce, None, false));
-    }
-    let key = owner_nonce_key(n, w, leaf, body);
-    let now = petal::sdk::now_ms();
+    // An explicit nonce is recorded like a reserved one. The body carries the
+    // nonce field, so each explicit nonce has its own record, and a retry of
+    // the same body finds the sent marker and resends instead of re-running
+    // the pre-send checks against a send that may already have landed.
+    let marker = body_digest(body);
+    let key = owner_nonce_key_for_digest(n, w, leaf, &marker);
+    let now = crate::host::now_ms();
     if let Some(pending) = load_json::<PendingNonce>(key.clone())? {
         let sent = load_bytes(&sent_marker_key(&key))?.is_some();
         return resume_pending(&pending, leaf, sent, now)
             .map(|completed| (pending.nonce, Some(key), completed))
             .map_err(invalid);
     }
-    let marker = hex::encode(sha3::Keccak256::digest(body));
-    let nonce = reserve_nonce(
-        &state_key(&[
-            "exchange",
-            "nonces",
-            if matches!(n, Network::Mainnet) {
-                "mainnet"
-            } else {
-                "testnet"
+    let nonce = match explicit {
+        Some(nonce) => {
+            reserve_explicit_nonce(n, w, leaf, nonce, &marker)?;
+            nonce
+        }
+        None => reserve_nonce(
+            &nonce_index_prefix(n, w),
+            &NonceIndexEntry::Routed {
+                digest: marker,
+                leaf: leaf.to_owned(),
             },
-            w,
-        ]),
-        &marker,
-    )?;
+        )?,
+    };
     let candidate = PendingNonce {
         nonce,
         expires_ms: u64::MAX,
@@ -576,11 +964,17 @@ fn resume_pending(
 /// Where an owner can see whether an uncertain action of this route executed.
 fn reconcile_reads(leaf: &str) -> &'static str {
     match leaf {
-        "order.json" => {
+        "order.json" | "builder_order.json" => {
             "users/<account>/frontend_open_orders.json and fills.json, matched by each order's c"
+        }
+        "approve_builder_fee.json" => {
+            "users/<account>/max_builder_fee/<builder>.json, to see the cap now in force"
         }
         "cancel.json" | "cancel_by_cloid.json" | "schedule_cancel.json" => {
             "users/<account>/frontend_open_orders.json, to see whether the orders are still open"
+        }
+        "set_abstraction.json" => {
+            "users/<account>/abstraction.json, to see the account's current mode"
         }
         "update_leverage.json" => {
             "users/<account>/clearinghouse.json, to see the asset's current leverage"
@@ -625,17 +1019,123 @@ fn clear_cleanup_replay(key: Option<&str>) -> Result<(), DispatchResponse> {
     let Some(key) = key else {
         return Ok(());
     };
-    match petal::sdk::store_del(key) {
+    match crate::host::store_del(key) {
         Ok(()) | Err(SdkError::Host(HostStatus::NotFound)) => Ok(()),
         Err(e) => Err(backend(e.message())),
     }
 }
-fn reserve_nonce(prefix: &str, marker: &str) -> Result<u64, DispatchResponse> {
-    let now = petal::sdk::now_ms();
+/// Where this wallet's used nonces are recorded, one entry per nonce holding
+/// the digest of the body it was reserved for.
+fn nonce_index_prefix(n: Network, w: &str) -> String {
+    state_key(&[
+        "exchange",
+        "nonces",
+        if matches!(n, Network::Mainnet) {
+            "mainnet"
+        } else {
+            "testnet"
+        },
+        w,
+    ])
+}
+
+/// What the wallet's nonce index holds for a nonce: the digest of the body
+/// that took it and the route that holds it. Entries written before the
+/// route was recorded are the digest alone, and still read.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum NonceIndexEntry {
+    Routed { digest: String, leaf: String },
+    Digest(String),
+}
+
+/// Reserve a nonce the caller chose. The same body may take it again, which
+/// is a retry. A nonce this Petal already holds for other bytes is refused,
+/// since Hyperliquid accepts a nonce once and the send could only fail; what
+/// the refusal advises depends on what became of those bytes.
+///
+/// Records are keyed on the body's exact bytes, so a retry that reformats
+/// the JSON (key order, whitespace) and a write that changes the amount look
+/// the same from here: other bytes under the same nonce. When the earlier
+/// bytes went out through this route, the refusal must not advise a fresh
+/// nonce: for a reformatted transfer, withdrawal or order that would be a
+/// second one. It says instead that the nonce may already have executed and
+/// where to look, as `withdraw_resume` does for a withdrawal. A fresh nonce
+/// is advised only when nothing was sent under it, or when the nonce belongs
+/// to another route, which is a different action however its bytes read.
+///
+/// An entry names the route that holds the nonce, so another route's bytes
+/// are a different action however they read, and a reservation this route
+/// releases cannot free a nonce another route still holds. Entries written
+/// before the route was recorded hold a digest alone; for those the record
+/// is looked up under this route and must name this nonce, since the same
+/// bytes written to two routes leave two records with one digest.
+fn reserve_explicit_nonce(
+    n: Network,
+    w: &str,
+    leaf: &str,
+    nonce: u64,
+    marker: &str,
+) -> Result<(), DispatchResponse> {
+    let key = format!("{}/{nonce}.json", nonce_index_prefix(n, w));
+    let entry = NonceIndexEntry::Routed {
+        digest: marker.to_owned(),
+        leaf: leaf.to_owned(),
+    };
+    let existing = match save_json_new(key.clone(), &entry, false) {
+        Ok(()) => return Ok(()),
+        Err(first_error) => match load_json::<NonceIndexEntry>(key)? {
+            Some(existing) => existing,
+            None => return Err(first_error),
+        },
+    };
+    let different_action = || {
+        invalid(format!(
+            "nonce {nonce} was already used by this Petal for a different action; Hyperliquid accepts a nonce once, so choose another or omit nonce"
+        ))
+    };
+    let existing = match existing {
+        NonceIndexEntry::Routed { leaf: holder, .. } if holder != leaf => {
+            return Err(different_action());
+        }
+        NonceIndexEntry::Routed { digest, .. } | NonceIndexEntry::Digest(digest) => digest,
+    };
+    if existing == marker {
+        // The entry was written and the record was not; the same bytes take
+        // it up. A bare digest may be another route's, which the record
+        // under this route would have shown had it been this route's.
+        return Ok(());
+    }
+    let prior_key = owner_nonce_key_for_digest(n, w, leaf, &existing);
+    let Some(prior) =
+        load_json::<PendingNonce>(prior_key.clone())?.filter(|prior| prior.nonce == nonce)
+    else {
+        return Err(different_action());
+    };
+    // Said without "other bytes": `approve_builder_fee.json` keys its record
+    // on the body and a generation, so its exact body, written again after
+    // the approval completed, arrives here too.
+    if prior.completed {
+        return Err(invalid(format!(
+            "nonce {nonce} already executed on Hyperliquid for an earlier {leaf} write, and this body is not the one recorded for it. If this is that write again, it is done and nothing was sent. If it is a different action, choose another nonce or omit nonce"
+        )));
+    }
+    if nonce_was_sent(Some(&prior_key))? {
+        return Err(invalid(format!(
+            "nonce {nonce} was already sent to Hyperliquid for an earlier {leaf} body with other bytes, and its outcome is not confirmed here. If this is that write again, reformatted, it may already have executed, and a fresh nonce is a new action that can duplicate it: first reconcile through last_response.json and {}, and choose another nonce only if it did not execute. A retry must repeat the exact body that sent it",
+            reconcile_reads(leaf)
+        )));
+    }
+    Err(invalid(format!(
+        "nonce {nonce} is reserved by this Petal for an earlier {leaf} body with other bytes that was never sent; a retry must repeat the exact body, so repeat it, or choose another nonce or omit nonce"
+    )))
+}
+fn reserve_nonce(prefix: &str, entry: &(impl Serialize + ?Sized)) -> Result<u64, DispatchResponse> {
+    let now = crate::host::now_ms();
     for offset in 0..1024_u64 {
         let nonce = now.saturating_add(offset);
         let key = format!("{prefix}/{nonce}.json");
-        match save_json_new(key.clone(), &marker, false) {
+        match save_json_new(key.clone(), entry, false) {
             Ok(()) => return Ok(nonce),
             Err(first_error) => match load_bytes(&key) {
                 Ok(Some(_)) => continue,
@@ -646,24 +1146,33 @@ fn reserve_nonce(prefix: &str, marker: &str) -> Result<u64, DispatchResponse> {
     }
     Err(backend("unable to reserve a unique Hyperliquid nonce"))
 }
-fn session_nonce(
+/// The nonce already stored for this operation, reserving nothing.
+///
+/// Kept apart from the reservation so a settled operation can be answered
+/// before any live check runs. A retry of an order that already executed must
+/// not be refused because `/info` is unreachable or because the approved cap
+/// was lowered after it filled.
+fn session_pending_nonce(
     n: Network,
     w: &str,
     id: &str,
-    action: &ExchangeAction,
-    vault: Option<&str>,
-    expires: Option<u64>,
-    explicit: Option<u64>,
-) -> Result<(u64, Option<String>, bool), DispatchResponse> {
-    if let Some(nonce) = explicit {
-        return Ok((nonce, None, false));
-    }
-    let digest = session_operation_digest(action, vault, expires)?;
+    digest: &str,
+) -> Result<Option<(u64, String, bool)>, DispatchResponse> {
     let key = session_key(n, w, id, &format!("operations/{digest}/nonce.json"));
-    if let Some(pending) = load_json::<PendingNonce>(key.clone())? {
-        return Ok((pending.nonce, Some(key), pending.completed));
-    }
-    let nonce = reserve_nonce(&session_key(n, w, id, "nonces"), &digest)?;
+    Ok(load_json::<PendingNonce>(key.clone())?
+        .map(|pending| (pending.nonce, key, pending.completed)))
+}
+
+/// Reserves a nonce for an operation that has none. Called only once the
+/// order is known admissible, so a refused order reserves nothing.
+fn session_reserve_nonce(
+    n: Network,
+    w: &str,
+    id: &str,
+    digest: &str,
+) -> Result<(u64, Option<String>, bool), DispatchResponse> {
+    let key = session_key(n, w, id, &format!("operations/{digest}/nonce.json"));
+    let nonce = reserve_nonce(&session_key(n, w, id, "nonces"), digest)?;
     let candidate = PendingNonce {
         nonce,
         expires_ms: u64::MAX,
@@ -745,6 +1254,9 @@ pub fn usd_send(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
     if completed {
         return ok_write();
     }
+    if let Err(e) = preflight_account_mode(n, &w, pending_nonce_key.as_deref(), "usdSend") {
+        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
+    }
     let (action, payload) = match protocol::usd_send_payload(n, dest, &req.amount, nonce) {
         Ok(x) => x,
         Err(e) => return invalid(e),
@@ -812,6 +1324,10 @@ pub fn usd_class_transfer(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Disp
     if completed {
         return ok_write();
     }
+    if let Err(e) = preflight_account_mode(n, &w, pending_nonce_key.as_deref(), "usdClassTransfer")
+    {
+        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
+    }
     let (action, payload) =
         match protocol::usd_class_transfer_payload(n, &req.amount, req.to_perp, nonce) {
             Ok(x) => x,
@@ -851,6 +1367,551 @@ pub fn usd_class_transfer(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Disp
             if let Some(key) = pending_nonce_key
                 && let Err(e) = save_pending(&key, nonce, true)
             {
+                return e;
+            }
+            ok_write()
+        }
+        Err(e) => e,
+    }
+}
+/// Reports which builder address `approve_builder_fee.json` would use as its
+/// default today, and why, for `settings/status.json`.
+pub fn builder_address_status() -> settings::BuilderAddressStatus {
+    settings::default_builder_address_status()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetAbstraction {
+    #[serde(default)]
+    user: Option<String>,
+    abstraction: String,
+    #[serde(default)]
+    nonce: Option<u64>,
+}
+fn set_abstraction_user_mismatch(user: &str, owner: &str) -> String {
+    format!(
+        "user {user} is not this wallet's owner address {owner}; nothing was sent. Hyperliquid changes the mode of the signing account only, so name that address as user or omit it"
+    )
+}
+/// What the owner sees when signing an account mode change.
+fn set_abstraction_advisory(n: Network, user: &str, abstraction: &str) -> Vec<u8> {
+    let mode = match abstraction {
+        "disabled" => {
+            "standard mode (disabled): spot and perp USDC are separate balances again, so USDC on the spot side no longer backs perp positions and the margin behind any open position can fall; usdSend and usdClassTransfer are allowed, and usdClassTransfer moves USDC between the two sides"
+        }
+        "unifiedAccount" => {
+            "unified account mode (unifiedAccount): spot and perp USDC are merged, and Hyperliquid refuses usdSend and usdClassTransfer while it is active"
+        }
+        _ => {
+            "portfolio margin mode (portfolioMargin): the venue margins this account's positions as one portfolio, which changes its margin requirements and when it is liquidated; which transfers the venue allows in this mode is not checked by this Petal"
+        }
+    };
+    format!(
+        "Switches account {user} on Hyperliquid {} to {mode}.\nThis moves no funds and pays no fee; it changes how the venue treats this account's balances and which actions it accepts.",
+        n.chain()
+    )
+    .into_bytes()
+}
+/// Switches the account between Hyperliquid's account modes with the
+/// `userSetAbstraction` user action. Hyperliquid requires the main wallet's
+/// signature, so — like `usd_class_transfer` — this is owner-only and
+/// deliberately absent from the delegated agent session surface.
+///
+/// The signed `user` must be the signing account. Signer holds the key, so
+/// the Petal cannot read that address off anything before a signature
+/// exists: it takes `user` from the body, or from the address recovered from
+/// an earlier owner signature, and refuses to submit when the signer it
+/// recovers from this signature is anyone else.
+pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchResponse {
+    let req = match serde_json::from_slice::<SetAbstraction>(body) {
+        Ok(x) => x,
+        Err(e) => return invalid(format!("invalid set_abstraction body: {e}")),
+    };
+    let abstraction = match protocol::parse_account_abstraction(&req.abstraction) {
+        Ok(x) => x,
+        Err(e) => return invalid(e),
+    };
+    let cached_owner = cached_owner_address(&w);
+    let user_hex = match (&req.user, &cached_owner) {
+        (Some(raw), _) => match protocol::parse_address(raw) {
+            Ok(address) => format!("{address:#x}"),
+            Err(e) => return invalid(e),
+        },
+        (None, Some(owner)) => owner.clone(),
+        (None, None) => {
+            return invalid(
+                "user is required: this wallet has not signed through this Petal yet, so its address is not known here. Name the wallet's own account address as user",
+            );
+        }
+    };
+    // Refuse a `user` that is not this wallet's owner before the ceremony
+    // whenever the owner address is already known from an earlier signature,
+    // so the owner is not asked for a passkey tap the check below would then
+    // waste. The authoritative check on the recovered signer still runs below.
+    if let Some(owner) = cached_owner.as_deref()
+        && owner != user_hex
+    {
+        return invalid(set_abstraction_user_mismatch(&user_hex, owner));
+    }
+    let user = match protocol::parse_address(&user_hex) {
+        Ok(x) => x,
+        Err(e) => return invalid(e),
+    };
+    let (mut nonce, mut pending_nonce_key, completed) =
+        match owner_nonce(n, &w, "set_abstraction.json", body, req.nonce) {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
+    // The record is keyed on the body alone, so the same body written again
+    // after another mode change (disabled, unifiedAccount, disabled; or a
+    // switch from another client) finds a completed record for a mode that
+    // is no longer in force. And a nonce that was sent but whose response was
+    // lost has no completed record at all, so resending it would buy a venue
+    // refusal of the reused nonce on every retry, for a mode that may well be
+    // in force. The venue settles both: answer from the record only when it
+    // shows the requested mode, recording the completion a lost response did
+    // not; otherwise the write is a new action and takes a fresh nonce. A mode
+    // switch is idempotent, so the fresh nonce cannot duplicate anything.
+    let sent = match nonce_was_sent(pending_nonce_key.as_deref()) {
+        Ok(sent) => sent,
+        Err(e) => return e,
+    };
+    if completed || sent {
+        match live_account_abstraction(n, &user_hex) {
+            Ok(live) if live == abstraction => {
+                if !completed
+                    && let Some(key) = pending_nonce_key.as_deref()
+                    && let Err(e) = save_pending(key, nonce, true)
+                {
+                    return e;
+                }
+                return ok_write();
+            }
+            Ok(_) => {
+                if req.nonce.is_some() {
+                    return contradicted_explicit_nonce(nonce, "mode");
+                }
+                if let Some(key) = pending_nonce_key.as_deref()
+                    && let Err(e) = discard_pending(key)
+                {
+                    return e;
+                }
+                (nonce, pending_nonce_key, _) =
+                    match owner_nonce(n, &w, "set_abstraction.json", body, None) {
+                        Ok(x) => x,
+                        Err(e) => return e,
+                    };
+            }
+            Err(e) if completed => return unverified_account_mode(e),
+            Err(e) => return unconfirmed_account_mode(e),
+        }
+    }
+    let (action, payload) = match protocol::set_abstraction_payload(n, user, abstraction, nonce) {
+        Ok(x) => x,
+        Err(e) => return invalid(e),
+    };
+    let sig = match owner_sign_or_approval(
+        ctx,
+        &w,
+        &payload,
+        "hyperliquid.set_abstraction",
+        OwnerApproval {
+            pending_nonce_key: pending_nonce_key.as_deref(),
+            nonce,
+            kind: "set_abstraction",
+            advisory: Some(set_abstraction_advisory(n, &user_hex, abstraction)),
+            // A mode change moves nothing and pays nothing.
+            effects: ClaimEffects::none(),
+        },
+    ) {
+        Ok(sig) => sig,
+        Err(response) => return response,
+    };
+    let owner_address = match protocol::recover_signer_from_json(&payload.hash, &sig) {
+        Ok(address) => address,
+        Err(e) => return backend(e),
+    };
+    remember_owner_address(&w, &owner_address);
+    if owner_address != user_hex {
+        // Nothing has been sent, and the nonce record still says so; the
+        // corrected body is a new identity and takes a fresh nonce.
+        return invalid(set_abstraction_user_mismatch(&user_hex, &owner_address));
+    }
+    if let Some(key) = pending_nonce_key.as_ref()
+        && let Err(e) = save_pending(key, nonce, false)
+    {
+        return e;
+    }
+    match http_json(n, "/exchange", protocol::user_payload(action, nonce, sig)) {
+        Ok(v) => {
+            if let Err(e) = protocol::validate_exchange_response(&v) {
+                return backend(e);
+            }
+            if let Err(e) = save_json(last_response_key(n, &w), &v, false) {
+                return e;
+            }
+            if let Some(key) = pending_nonce_key
+                && let Err(e) = save_pending(&key, nonce, true)
+            {
+                return e;
+            }
+            ok_write()
+        }
+        Err(e) => e,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveBuilderFee {
+    #[serde(default)]
+    builder: Option<String>,
+    max_fee_tenths_bps: u32,
+    #[serde(default)]
+    nonce: Option<u64>,
+}
+/// What a repeated `approve_builder_fee.json` write is matched on. A body that
+/// omits `builder` resolves it from the release default, so
+/// the same body can mean a different builder later; matching on the body
+/// alone would report a new builder's approval as already done.
+///
+/// The generation is what lets a cap come back to a value it already held.
+/// Body and builder alone are not unique over time: approving 10, revoking
+/// with 0, then approving 10 again produces the first write's identity a
+/// second time, and its completed pending record would answer the venue call
+/// with a bare success while the cap stayed revoked. The generation advances
+/// on each completed approval, so a changed cap gets its own record while a
+/// retry of the cap in flight keeps the one it started.
+fn approve_builder_fee_identity(body: &[u8], resolved_builder: &str, generation: u64) -> Vec<u8> {
+    let mut identity = body.to_vec();
+    identity.extend_from_slice(b"\0builder=");
+    identity.extend_from_slice(resolved_builder.as_bytes());
+    identity.extend_from_slice(b"\0generation=");
+    identity.extend_from_slice(generation.to_string().as_bytes());
+    identity
+}
+
+/// The last cap this Petal successfully approved for one builder, and the
+/// generation that keys its pending-nonce record. Stored per network, wallet
+/// and builder, so one builder's history cannot answer for another's.
+#[derive(Debug, Serialize, Deserialize)]
+struct BuilderFeeApproval {
+    approved_tenths_bps: u32,
+    generation: u64,
+}
+
+/// Whether a stored approval record may be corroborated and answered from,
+/// rather than the approval being submitted again.
+///
+/// Extracted so the rule is reachable by a test: the call site sits in a route
+/// with no store or venue double, where deleting the whole guard left the
+/// suite green.
+fn may_corroborate_from_record(requested: u32, record: Option<&BuilderFeeApproval>) -> bool {
+    // A revocation is never answered from stored state. See the call site: the
+    // caller's belief that the builder can no longer charge is the point of
+    // revoking, and every input this shortcut rests on is a store key.
+    if requested == 0 {
+        return false;
+    }
+    record.is_some_and(|state| state.approved_tenths_bps == requested)
+}
+
+/// Whether the shortcut is taken at all: a record that may be corroborated,
+/// and no nonce already sent for the identity this request computes. A sent
+/// nonce is settled below the shortcut instead, against the same live cap:
+/// the two differ only in what a failed read says, and of a sent nonce the
+/// shortcut's "nothing was submitted; the existing cap is unchanged" is
+/// false on both counts. Extracted for the same reason as
+/// `may_corroborate_from_record`: the call site cannot be driven to the
+/// live read in the test build.
+fn may_take_corroboration_shortcut(
+    requested: u32,
+    record: Option<&BuilderFeeApproval>,
+    sent_before: bool,
+) -> bool {
+    !sent_before && may_corroborate_from_record(requested, record)
+}
+
+/// Records an approval the venue accepted.
+///
+/// The approval record lands before the nonce is marked completed, and the
+/// order is the whole point. A retry is answered without reaching the venue
+/// only from a completed nonce, so of the two partial failures that a crash
+/// between these writes can leave, the reachable one must be the one where
+/// nothing claims success. Writing the record first gives that: the record
+/// advances the generation, the generation is part of the identity the nonce
+/// is keyed on, and the retry therefore computes a fresh key and re-approves.
+///
+/// Swapped, the nonce would be marked completed under an identity whose
+/// generation never moved, and the retry would read success for a cap the
+/// venue never took. `an_approval_record_that_lands_first_keeps_a_retry_honest`
+/// fails if these two writes are ever reordered.
+fn commit_builder_fee_approval(
+    approval_key: String,
+    approved_tenths_bps: u32,
+    generation: u64,
+    pending_nonce_key: Option<String>,
+    nonce: u64,
+) -> Result<(), DispatchResponse> {
+    save_json(
+        approval_key,
+        &BuilderFeeApproval {
+            approved_tenths_bps,
+            generation: generation.saturating_add(1),
+        },
+        false,
+    )?;
+    if let Some(key) = pending_nonce_key {
+        save_pending(&key, nonce, true)?;
+    }
+    Ok(())
+}
+
+fn builder_fee_approval_key(n: Network, w: &str, resolved_builder: &str) -> String {
+    state_key(&[
+        "exchange",
+        "builder_fee_approvals",
+        if matches!(n, Network::Mainnet) {
+            "mainnet"
+        } else {
+            "testnet"
+        },
+        w,
+        resolved_builder,
+        "approval.json",
+    ])
+}
+
+/// Approves a maximum builder fee for a builder address. Hyperliquid requires
+/// this to be signed by the main wallet, so — like `usd_class_transfer` — it
+/// is deliberately absent from the delegated agent session surface: it is
+/// reached only through `owner_sign_or_approval`, never through a session's
+/// Signer-owned key.
+pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchResponse {
+    let req = match serde_json::from_slice::<ApproveBuilderFee>(body) {
+        Ok(x) => x,
+        Err(e) => return invalid(format!("invalid approve_builder_fee body: {e}")),
+    };
+    let resolved_builder = match settings::resolve_default_builder_address(req.builder.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return invalid(e),
+    };
+    // Resolved above, so an omitted `builder` is this release's default.
+    let builder_source = if req.builder.is_some() {
+        "explicit in this request"
+    } else {
+        "this release's default"
+    };
+    let builder = match protocol::parse_address(&resolved_builder) {
+        Ok(x) => x,
+        Err(e) => return invalid(e),
+    };
+    // The per-order builder field is required lowercase so it matches this
+    // approval byte-for-byte; require the approval's address the same way
+    // rather than silently normalizing it, so the two can never drift.
+    if resolved_builder != resolved_builder.to_ascii_lowercase() {
+        return invalid("builder address must be lowercase");
+    }
+    // The approval is a standing on-chain grant, so it is capped at the most
+    // any order this Petal can place could charge. Builder-bearing legs are
+    // accepted only on core perps, where the venue's own ceiling is the perp
+    // cap; the venue's higher spot ceiling is never reachable from here, and
+    // approving up to it would let the owner sign a grant ten times larger
+    // than any order they can place through this Petal.
+    if req.max_fee_tenths_bps > protocol::MAX_PERP_BUILDER_FEE_TENTHS_BPS {
+        return invalid(format!(
+            "max_fee_tenths_bps must be 0..={}; 0 revokes the builder's approval. This Petal places builder-bearing orders only on core perps, where the venue caps the fee at {} tenths of a basis point, so no approval above that is needed",
+            protocol::MAX_PERP_BUILDER_FEE_TENTHS_BPS,
+            protocol::MAX_PERP_BUILDER_FEE_TENTHS_BPS
+        ));
+    }
+    // A completed approval for the cap already in force is genuinely done, so
+    // a lost response can be retried without submitting twice. A different cap
+    // is a change and must reach the venue even when an identical body once
+    // did, which is what the generation below keys apart.
+    let approval_key = builder_fee_approval_key(n, &w, &resolved_builder);
+    let approval = match load_json::<BuilderFeeApproval>(approval_key.clone()) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let generation = approval.as_ref().map_or(0, |state| state.generation);
+    let identity = approve_builder_fee_identity(body, &resolved_builder, generation);
+    // A nonce already sent for this identity is the venue's to settle, below:
+    // the shortcut reads the same live cap, but on a failed read it would say
+    // that nothing was submitted and the cap is unchanged, which of a sent
+    // nonce is false on both counts. The settlement says it is unconfirmed.
+    let sent_before = match nonce_was_sent(Some(&owner_nonce_key(
+        n,
+        &w,
+        "approve_builder_fee.json",
+        &identity,
+    ))) {
+        Ok(sent) => sent,
+        Err(e) => return e,
+    };
+    // A revocation is never answered from stored state, and never from this
+    // shortcut at all. Everything it rests on — the approval record, the owner
+    // address it probes with — is a store key, so a caller who writes 0 and
+    // reads success would believe the builder can no longer charge while it
+    // still can. That belief is the whole point of revoking, so a revocation
+    // always reaches the venue, at the cost of a ceremony on an operation that
+    // is rare and deliberate.
+    //
+    // For a cap being raised or kept the same, a false success fails closed
+    // instead: the builder is not authorized, so the order preflight refuses
+    // the order rather than letting an undisclosed fee through.
+    if may_take_corroboration_shortcut(req.max_fee_tenths_bps, approval.as_ref(), sent_before) {
+        // This record is ours, not the venue's. Another client approving a
+        // different cap for the same wallet leaves it stale, and answering
+        // from it alone would report a cap that is not in force.
+        //
+        // What this is NOT: proof. `cached_owner_address` is a store key and
+        // `/info` is proxied by the same Machine, so both inputs are within
+        // what Sealed Approvals already concedes a compromised Machine may
+        // lie about. This closes honest staleness; it is an optimization with
+        // a corroboration check, not a control.
+        //
+        // The owner address is only known here from an earlier signature, so
+        // when it is not cached the shortcut is simply not taken: the approval
+        // then reaches the venue.
+        match cached_owner_address(&w)
+            .map(|account| live_builder_fee_cap(n, &account, &resolved_builder))
+        {
+            Some(Ok(live)) if live == u64::from(req.max_fee_tenths_bps) => return ok_write(),
+            // An approval that cannot read the cap submitted nothing, and the
+            // bare transport or status error cannot say so for itself.
+            Some(Err(e)) => return unverified_builder_fee_cap(e),
+            Some(Ok(_)) | None => {}
+        }
+    }
+    let (mut nonce, mut pending_nonce_key, completed) =
+        match owner_nonce(n, &w, "approve_builder_fee.json", &identity, req.nonce) {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
+    // A nonce that was sent but whose response was lost has no approval
+    // record, so the retry would miss the shortcut above and resubmit on a
+    // nonce Hyperliquid refuses as reused, failing although the cap may be
+    // in force. Let the venue settle it: if `maxBuilderFee` already equals
+    // the request (a revocation included), record the approval and answer
+    // success; if not, the send never landed or was overtaken, and the
+    // retry is a new action on a fresh nonce. Approving a cap is idempotent,
+    // so the fresh nonce cannot duplicate anything. Without the owner address
+    // nothing can be read, and the resend proceeds as before.
+    if !completed
+        && let Some(key) = pending_nonce_key.clone()
+        && matches!(nonce_was_sent(Some(&key)), Ok(true))
+        && let Some(account) = cached_owner_address(&w)
+    {
+        match live_builder_fee_cap(n, &account, &resolved_builder) {
+            Ok(live) if live == u64::from(req.max_fee_tenths_bps) => {
+                if let Err(e) = commit_builder_fee_approval(
+                    approval_key,
+                    req.max_fee_tenths_bps,
+                    generation,
+                    Some(key),
+                    nonce,
+                ) {
+                    return e;
+                }
+                return ok_write();
+            }
+            Ok(_) => {
+                if req.nonce.is_some() {
+                    return contradicted_explicit_nonce(nonce, "cap");
+                }
+                if let Err(e) = discard_pending(&key) {
+                    return e;
+                }
+                (nonce, pending_nonce_key, _) =
+                    match owner_nonce(n, &w, "approve_builder_fee.json", &identity, None) {
+                        Ok(x) => x,
+                        Err(e) => return e,
+                    };
+            }
+            Err(e) => return unconfirmed_builder_fee_cap(e, &resolved_builder),
+        }
+    }
+    // Not the guard for the window between a venue success and the approval
+    // record below. In that window the stored record still reads
+    // `completed: false`, because it is marked completed only after the
+    // record lands; and once the record does land it advances the generation
+    // this identity is keyed on, so a later retry computes a different key and
+    // never reads this one again.
+    //
+    // What still reaches here is a concurrent writer: one that computed this
+    // identity before the generation moved, then lost the create race to a
+    // request that has since completed. Answering success is truthful for it,
+    // because the cap did land.
+    if completed {
+        return ok_write();
+    }
+    let max_fee_rate = protocol::builder_fee_max_rate_string(req.max_fee_tenths_bps);
+    let (action, payload) =
+        match protocol::approve_builder_fee_payload(n, builder, &max_fee_rate, nonce) {
+            Ok(x) => x,
+            Err(e) => return invalid(e),
+        };
+    let sig = match owner_sign_or_approval(
+        ctx,
+        &w,
+        &payload,
+        "hyperliquid.approve_builder_fee",
+        OwnerApproval {
+            pending_nonce_key: pending_nonce_key.as_deref(),
+            nonce,
+            kind: "approve_builder_fee",
+            advisory: Some(builder_fee_approval_advisory(
+                n,
+                &resolved_builder,
+                req.max_fee_tenths_bps,
+                builder_source,
+            )),
+            // Approving a cap charges nothing by itself — only a later order
+            // that actually carries a builder fee has an effect to declare —
+            // and Broker's DeclaredFee schema has no field for a bare ceiling
+            // in any case (only `{"kind":"fee",...}` or `{"kind":"none"}`).
+            effects: ClaimEffects::none(),
+        },
+    ) {
+        Ok(sig) => sig,
+        Err(response) => return response,
+    };
+    // A signature the signer cannot be recovered from is not one Hyperliquid
+    // would accept either; refuse before submitting, as the other owner
+    // routes do, instead of learning that from the venue.
+    let owner_address = match protocol::recover_signer_from_json(&payload.hash, &sig) {
+        Ok(address) => address,
+        Err(e) => return backend(e),
+    };
+    remember_owner_address(&w, &owner_address);
+    if let Some(key) = pending_nonce_key.as_ref()
+        && let Err(e) = save_pending(key, nonce, false)
+    {
+        return e;
+    }
+    match http_json(n, "/exchange", protocol::user_payload(action, nonce, sig)) {
+        Ok(v) => {
+            if let Err(e) = protocol::validate_exchange_response(&v) {
+                return backend(e);
+            }
+            // The record first: the venue has accepted, so what a retry must
+            // find is the approval record, not the diagnostic copy of the
+            // response. Saved the other way round, a failed `last_response`
+            // write would return an error with the cap in force and no
+            // record of it, and the retry would resubmit on the pending
+            // nonce instead of taking the corroboration shortcut.
+            if let Err(e) = commit_builder_fee_approval(
+                approval_key,
+                req.max_fee_tenths_bps,
+                generation,
+                pending_nonce_key,
+                nonce,
+            ) {
+                return e;
+            }
+            if let Err(e) = save_json(last_response_key(n, &w), &v, false) {
                 return e;
             }
             ok_write()
@@ -951,6 +2012,52 @@ struct WithdrawOperation {
     #[serde(default)]
     response: Option<Value>,
     updated_ms: u64,
+}
+
+/// What the owner sees when approving a builder-fee cap. The recipient and
+/// the ceiling are otherwise only inside the EIP-712 hash, so without this
+/// the ceremony could not show which builder is being approved, or for how
+/// much, or where that address came from.
+fn builder_fee_approval_advisory(
+    n: Network,
+    builder: &str,
+    cap_tenths_bps: u32,
+    source: &str,
+) -> Vec<u8> {
+    let mut lines = vec![
+        format!(
+            "Approves builder {builder} to charge up to {} ({cap_tenths_bps} tenths of a basis point) of each fill's notional on this account's Hyperliquid {} orders.",
+            protocol::builder_fee_max_rate_string(cap_tenths_bps),
+            n.chain()
+        ),
+        format!("Builder address source: {source}."),
+    ];
+    if cap_tenths_bps == 0 {
+        lines.push("A cap of 0% revokes this builder's approval.".to_owned());
+    } else {
+        lines.push(
+            "Only orders that name this builder pay it. This Petal places builder-bearing orders only on core perps, where Hyperliquid enforces its own ceiling of 0.1%."
+                .to_owned(),
+        );
+    }
+    lines.join("\n").into_bytes()
+}
+
+/// What the owner sees when signing an order that carries a builder fee.
+fn builder_order_advisory(builder: &str, fee_tenths_bps: u32, fee_micros: u64) -> Vec<u8> {
+    let legs = "across all legs, reduce-only included";
+    [
+        format!(
+            "This order pays a builder fee to {builder}: {} ({fee_tenths_bps} tenths of a basis point) of each fill's notional.",
+            protocol::builder_fee_max_rate_string(fee_tenths_bps)
+        ),
+        format!(
+            "Declared upper bound: {} USDC {legs}; the venue deducts the exact fee from each fill.",
+            micros_decimal(fee_micros)
+        ),
+    ]
+    .join("\n")
+    .into_bytes()
 }
 
 fn withdraw_advisory(amount_micros: u64, destination: Address) -> Vec<u8> {
@@ -1086,7 +2193,7 @@ pub fn withdraw(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
         payload_hash: hex::encode(payload.hash),
         status: "approval_pending".into(),
         response: None,
-        updated_ms: petal::sdk::now_ms(),
+        updated_ms: crate::host::now_ms(),
     };
     let stored = match load_json::<WithdrawOperation>(op_key.clone()) {
         Ok(x) => x,
@@ -1103,7 +2210,7 @@ pub fn withdraw(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
                 stale_marker,
                 record,
             } => {
-                if stale_marker && let Err(e) = petal::sdk::store_del(&marker_key) {
+                if stale_marker && let Err(e) = crate::host::store_del(&marker_key) {
                     return backend(e.message());
                 }
                 record
@@ -1177,7 +2284,7 @@ pub fn withdraw(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
         None => intent,
     };
     op.status = "submitted".into();
-    op.updated_ms = petal::sdk::now_ms();
+    op.updated_ms = crate::host::now_ms();
     if let Err(e) = save_json(op_key.clone(), &op.clone(), false) {
         return backend(format!(
             "could not persist the submission state for withdrawal nonce {nonce}; refusing to submit: {e:?}"
@@ -1191,7 +2298,7 @@ pub fn withdraw(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
             };
             op.status = status.into();
             op.response = Some(v.clone());
-            op.updated_ms = petal::sdk::now_ms();
+            op.updated_ms = crate::host::now_ms();
             if let Err(e) = save_json(op_key, &op, false) {
                 return e;
             }
@@ -1199,7 +2306,7 @@ pub fn withdraw(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
                 // Record the exact rejection, then release the submission slot
                 // so an explicit retry of this body replays the identical
                 // action instead of being stranded.
-                let _ = petal::sdk::store_del(&marker_key);
+                let _ = crate::host::store_del(&marker_key);
                 return outcome;
             }
             if let Err(e) = save_json(last_response_key(n, &w), &v, false) {
@@ -1253,7 +2360,7 @@ pub fn withdraw_children(ctx: &Ctx) -> Result<Vec<petal::RouteChild>, DispatchRe
     let w = wallet(ctx)?;
     let prefix = withdraw_record_prefix(n, &w);
     let keys =
-        petal::sdk::store_list(&prefix, MAX_BODY).map_err(|error| backend(error.message()))?;
+        crate::host::store_list(&prefix, MAX_BODY).map_err(|error| backend(error.message()))?;
     Ok(withdraw_record_names(&prefix, &keys)
         .into_iter()
         .map(petal::file)
@@ -1323,11 +2430,48 @@ fn request_session_key(
         // The host replaces this legacy field with the package-authenticated
         // canonical route scope declared in [[key.derive]].
         allowed_routes: Vec::new(),
-        allowed_operation_classes: vec!["hyperliquid.agent_action".into()],
+        allowed_operation_classes: session_key_classes(),
         allowed_crypto_suites: vec!["secp256k1-keccak256-recoverable".into()],
         maximum_lifetime_ms: lifetime_ms,
     })
     .map_err(|error| backend(error.message()))
+}
+
+/// The operation classes a session key may sign under: the fee-free
+/// `hyperliquid.agent_action` surface, for every session. The fee-bearing
+/// builder-order class is deliberately absent, so no session key can sign an
+/// order that declares a fee. Builder fees are owner-signed only.
+///
+/// That is narrower than this Petal can otherwise express, and the reason is
+/// in Bloom at the pinned revision. Two of its rules meet badly:
+///
+/// - `[[key.derive]].allowed_routes` is the *whole* route set every derived
+///   key receives. The host overwrites whatever route list the Petal requests
+///   with the manifest's (`bloom-petals/src/vm.rs`), so the set cannot vary
+///   per key.
+/// - The daemon then requires every route in that set to share at least one
+///   operation class with what the key requested, and denies the derivation
+///   outright when one does not (`bloom-daemon`, "has no scoped provenance
+///   class"). Package validation separately requires every allowed route's
+///   signing intent to appear in `operation_classes`
+///   (`bloom-petals/src/package.rs`).
+///
+/// Together those make a route whose class only *some* keys request
+/// unrepresentable: a session builder-order route listed in `[[key.derive]]`
+/// denies every session key that did not also request the builder class —
+/// that is, every plain session. Requesting the class for all sessions would
+/// restore creation at the cost of the control, since every session key would
+/// then be granted the fee-bearing class and only `session.json`, a
+/// Machine-owned record, would bound the builder.
+///
+/// So there is no session builder-order route and the class stays out of
+/// here. Adding one later needs the route file, its manifest entry and the
+/// class here, once Bloom narrows a key's grants instead of refusing the
+/// derivation — and it needs the reusable key-scope approval to carry value
+/// limits as well, or Broker denies the fee claim with
+/// `VALUE_ASSET_NOT_ALLOWED` whatever the key scope says.
+fn session_key_classes() -> Vec<String> {
+    vec!["hyperliquid.agent_action".to_owned()]
 }
 
 fn session_key_slot(n: Network, session_id: &str) -> String {
@@ -1361,6 +2505,10 @@ struct NewSession {
     #[serde(default)]
     assets: Vec<String>,
     #[serde(default)]
+    builder_address: Option<String>,
+    #[serde(default)]
+    max_builder_fee_tenths_bps: Option<u32>,
+    #[serde(default)]
     nonce: Option<u64>,
 }
 
@@ -1387,6 +2535,18 @@ fn session_preflight(req: &NewSession) -> Result<String, String> {
         .is_some_and(|value| !(1..=50).contains(&value))
     {
         return Err("max_leverage must be 1..=50".into());
+    }
+    // Builder fees are owner-signed only; `session_key_classes` has the two
+    // Bloom reasons no session key can carry the fee-bearing class. A bound
+    // is refused rather than stored, since nothing could honour it.
+    if req.builder_address.is_some() || req.max_builder_fee_tenths_bps.is_some() {
+        return Err(
+            "session-signed builder fees are not available: no session key carries the \
+             fee-bearing class, so a builder bound cannot be honoured; submit \
+             builder-bearing orders through the owner-signed \
+             exchange/[wallet]/[index]/builder_order.json route"
+                .into(),
+        );
     }
     valid_session_id(&req.id)?;
     let agent_name = req
@@ -1767,7 +2927,7 @@ fn active_session(n: Network, w: &str, id: &str) -> Result<Session, DispatchResp
         retire_session_key(n, w, id, &session)?;
         return Err(denied("session is stopped"));
     }
-    if session.expires_ms <= petal::sdk::now_ms() {
+    if session.expires_ms <= crate::host::now_ms() {
         retire_session_key(n, w, id, &session)?;
         return Err(denied("session has expired"));
     }
@@ -1831,7 +2991,7 @@ fn cleanup_session(
         return Ok((session, SessionSigning::DelegatedThenOwner));
     }
     match load_session(n, w, id) {
-        Ok(Some(session)) if session.stopped || session.expires_ms <= petal::sdk::now_ms() => {
+        Ok(Some(session)) if session.stopped || session.expires_ms <= crate::host::now_ms() => {
             Ok((session, SessionSigning::Owner))
         }
         // An unloadable or still-live session keeps the original denial.
@@ -1880,21 +3040,50 @@ fn session_submit(
     if let Err(e) = session_policy(s, &action) {
         return denied(e);
     }
+    // The claim (and every market and bound refusal) comes before the
+    // builder-approval check and before any nonce or receipt is reserved, so
+    // an order refused here reserves nothing and never prompts an approval.
+    let effects = match order_claim_effects(&action) {
+        Ok(effects) => effects,
+        Err(e) => return invalid(e),
+    };
+    let operation_digest = match session_operation_digest(&action, vault_str.as_deref(), expires) {
+        Ok(digest) => digest,
+        Err(e) => return e,
+    };
+    // A settled operation is answered before any live check, as the owner path
+    // does: `owner_action_write` returns on `completed` before it checks the
+    // builder approval. Checking first here meant a retry of an order already
+    // on the book could fail on an `/info` outage, or on a cap lowered after
+    // it filled, and an agent reading that error may place the order again.
+    let stored_nonce = match explicit_nonce {
+        Some(_) => None,
+        None => match session_pending_nonce(n, w, id, &operation_digest) {
+            Ok(stored) => stored,
+            Err(e) => return e,
+        },
+    };
+    if matches!(stored_nonce, Some((_, _, true))) {
+        if let Err(e) = clear_cleanup_replay(replay_key) {
+            return e;
+        }
+        return ok_write();
+    }
+    if let Err(e) = ensure_builder_fee_is_approved(n, &s.owner_address, &action) {
+        return e;
+    }
     if let Err(e) = verify_live_session_leverage(n, s, &action) {
         return e;
     }
-    let (nonce, operation_key, completed) = match session_nonce(
-        n,
-        w,
-        id,
-        &action,
-        vault_str.as_deref(),
-        expires,
-        explicit_nonce,
-    ) {
-        Ok(x) => x,
-        Err(e) => return e,
+    let (nonce, operation_key, completed) = match (explicit_nonce, stored_nonce) {
+        (Some(nonce), _) => (nonce, None, false),
+        (None, Some((nonce, key, _))) => (nonce, Some(key), false),
+        (None, None) => match session_reserve_nonce(n, w, id, &operation_digest) {
+            Ok(x) => x,
+            Err(e) => return e,
+        },
     };
+    // Only the lost-race path above can still report a completed operation.
     if completed {
         if let Err(e) = clear_cleanup_replay(replay_key) {
             return e;
@@ -1913,10 +3102,6 @@ fn session_submit(
         item_count: receipt_item_count,
         targets: &receipt_targets,
     });
-    let operation_digest = match session_operation_digest(&action, vault_str.as_deref(), expires) {
-        Ok(digest) => digest,
-        Err(e) => return e,
-    };
     let receipt_reservations = receipt_batch.as_ref().map_or_else(Vec::new, |batch| {
         receipt_reservations(nonce, &operation_digest, batch)
     });
@@ -1945,7 +3130,7 @@ fn session_submit(
             None,
             key_ref_jcs,
             None,
-            ClaimEffects::none(),
+            effects.clone(),
         )
     };
     let mut signed = sign(match signing {
@@ -2015,7 +3200,7 @@ fn session_submit(
             if let Err(e) = save_json(session_key(n, w, id, "last_response.json"), &v, false) {
                 return e;
             }
-            let _ = petal::sdk::store_del(&session_key(n, w, id, "last_error.json"));
+            let _ = crate::host::store_del(&session_key(n, w, id, "last_error.json"));
             let _ = append_audit(
                 n,
                 w,
@@ -2089,10 +3274,10 @@ fn append_audit(n: Network, w: &str, id: &str, event: &Value) -> Result<(), Disp
     let time = event
         .get("time_ms")
         .and_then(Value::as_u64)
-        .unwrap_or_else(petal::sdk::now_ms);
+        .unwrap_or_else(crate::host::now_ms);
     let digest = hex::encode(sha3::Keccak256::digest(&line));
     let key = session_key(n, w, id, &format!("audit/{time:020}-{digest}.jsonl"));
-    match petal::sdk::store_put_new(&key, &line, false) {
+    match crate::host::store_put_new(&key, &line, false) {
         Ok(()) => Ok(()),
         Err(e) => match load_bytes(&key) {
             Ok(Some(existing)) if existing == line => Ok(()),
@@ -2109,7 +3294,7 @@ pub fn read_audit(n: Network, w: &str, id: &str) -> Result<Vec<u8>, String> {
         out.clear();
     }
     let prefix = session_key(n, w, id, "audit/");
-    let mut keys = petal::sdk::store_list(&prefix, MAX_BODY).map_err(|e| e.message())?;
+    let mut keys = crate::host::store_list(&prefix, MAX_BODY).map_err(|e| e.message())?;
     keys.sort();
     for key in keys.iter().skip(keys.len().saturating_sub(1024)) {
         let Some(line) = load_bytes_result(key).map_err(|e| e.message())? else {
@@ -2286,7 +3471,7 @@ fn session_close_all(
         Ok(pending) => pending,
         Err(e) => return e,
     };
-    if let Some(action) = live_cleanup_replay(pending, petal::sdk::now_ms()) {
+    if let Some(action) = live_cleanup_replay(pending, crate::host::now_ms()) {
         return session_agent_submit(ctx, n, w, id, s, action, signing, Some(replay_key.as_str()));
     }
     let state = match http_json(
@@ -2377,7 +3562,7 @@ fn session_allows_asset(session: &Session, asset: u32) -> bool {
 }
 fn session_policy(s: &Session, a: &ExchangeAction) -> Result<(), String> {
     a.validate()?;
-    let is_perpetual = |asset: u32| asset < 10_000;
+    let is_perpetual = protocol::is_core_perp_asset;
     let all_perpetual = match a {
         ExchangeAction::Order { orders, .. } => orders.iter().all(|o| is_perpetual(o.asset)),
         ExchangeAction::Cancel { cancels, .. } => cancels.iter().all(|o| is_perpetual(o.asset)),
@@ -2388,7 +3573,10 @@ fn session_policy(s: &Session, a: &ExchangeAction) -> Result<(), String> {
         ExchangeAction::ScheduleCancel { .. } => true,
     };
     if !all_perpetual {
-        return Err("delegated sessions do not support spot asset ids".into());
+        return Err(
+            "delegated sessions support only core perpetual asset ids, not spot, HIP-3 or outcome assets"
+                .into(),
+        );
     }
     if let ExchangeAction::UpdateLeverage { leverage, .. } = a
         && s.max_leverage.is_some_and(|m| *leverage > m)
@@ -2431,6 +3619,21 @@ fn session_policy(s: &Session, a: &ExchangeAction) -> Result<(), String> {
         if !all_allowed {
             return Err("asset is outside the session allow-list".into());
         }
+    }
+    // Builder fees are owner-signed only. The session order route refuses a
+    // builder before it gets here; this is the policy saying the same, so no
+    // session action can sign under the fee-bearing class whichever route
+    // carried it. `session_key_classes` has the two Bloom reasons.
+    if let ExchangeAction::Order {
+        builder: Some(_), ..
+    } = a
+    {
+        return Err(
+            "session-signed builder fees are not available: no session key carries the \
+             fee-bearing class; submit builder-bearing orders through the owner-signed \
+             exchange/[wallet]/[index]/builder_order.json route"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -2498,6 +3701,183 @@ fn active_asset_leverage(state: &Value) -> Option<u32> {
         .parse::<u32>()
         .ok()
 }
+
+/// The cap Hyperliquid reports in force for this wallet and builder.
+///
+/// More current than our own approval record, which is only what this Petal
+/// last submitted and goes stale the moment another client approves for the
+/// same wallet. Not authoritative in the strong sense: the request is proxied
+/// by the Machine, which Sealed Approvals already treats as able to lie.
+/// Reads the cap Hyperliquid currently has on record.
+///
+/// The error is deliberately left bare. Two routes check this cap and they
+/// owe the caller different things: an approval that fails here submitted
+/// nothing and left the existing cap alone, while an order preflight was
+/// never changing a cap at all. Each call site adds its own wording, so a
+/// failed order can no longer tell an agent that a cap it never touched is
+/// unchanged — which invites a pointless re-approval instead of a retry.
+fn live_builder_fee_cap(n: Network, account: &str, builder: &str) -> Result<u64, DispatchResponse> {
+    http_json(
+        n,
+        "/info",
+        json!({"type": "maxBuilderFee", "user": account, "builder": builder}),
+    )?
+    .as_u64()
+    .ok_or_else(|| backend("Hyperliquid returned a non-numeric maxBuilderFee response"))
+}
+
+fn cap_check_cause(e: &DispatchResponse) -> String {
+    match e {
+        DispatchResponse::Error { message, .. } => message.clone(),
+        _ => "unknown error".to_owned(),
+    }
+}
+
+/// Says that the approval was not attempted, which the underlying transport or
+/// status error cannot say for itself.
+fn unverified_builder_fee_cap(e: DispatchResponse) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "could not check the builder's currently approved cap with Hyperliquid, so nothing was submitted; the existing cap is unchanged and this is safe to retry: {cause}"
+    ))
+}
+
+/// Says that an earlier approval on this nonce reached the venue and is not
+/// confirmed, so the cap may already have moved. The retry re-enters the same
+/// settlement against the live cap, so it stays safe; what this must not say
+/// is that nothing was submitted or that the cap is unchanged, which is what
+/// `unverified_builder_fee_cap` says of a first attempt.
+fn unconfirmed_builder_fee_cap(e: DispatchResponse, builder: &str) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "an earlier approve_builder_fee.json write on this nonce was sent to Hyperliquid and its outcome is unconfirmed; the builder's current cap could not be read, so it may or may not have changed. Nothing new was sent. Retry the same body, which settles against the live cap, or read users/<account>/max_builder_fee/{builder}.json: {cause}"
+    ))
+}
+
+/// Says that the order was not sent. It must not mention the approved cap
+/// being unchanged: an order preflight never changes one, and saying so sends
+/// an agent to re-approve when the order is what needs retrying.
+fn unverified_builder_order_cap(e: DispatchResponse) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "could not check the builder's approved cap with Hyperliquid, so nothing was sent; this is safe to retry: {cause}"
+    ))
+}
+
+fn live_account_abstraction(n: Network, account: &str) -> Result<String, DispatchResponse> {
+    http_json(
+        n,
+        "/info",
+        json!({"type": "userAbstraction", "user": account}),
+    )?
+    .as_str()
+    .map(str::to_owned)
+    .ok_or_else(|| backend("Hyperliquid returned a non-string userAbstraction response"))
+}
+
+/// Why `action` cannot be sent while the account is in `mode`, if it cannot.
+/// Hyperliquid refuses usdSend and usdClassTransfer in unified account mode,
+/// the mode every new account starts in, and the refusal would otherwise
+/// arrive only after the owner's ceremony.
+///
+/// The two refusals differ in what they advise. A usdSend needs standard
+/// mode, so the caller is told how to switch, and what the switch costs: it
+/// splits spot and perp USDC, which can take margin from open perp positions.
+/// A usdClassTransfer in unified mode has nothing to move, since the two
+/// balances are one; the caller is told that first, and the switch only as
+/// the step for an account that must hold them apart.
+fn account_mode_refusal(mode: &str, action: &str) -> Option<String> {
+    if mode != "unifiedAccount" {
+        return None;
+    }
+    Some(match action {
+        "usdClassTransfer" => "this account is in unified account mode, in which spot and perp USDC are one balance, so there is nothing to move between them and Hyperliquid refuses usdClassTransfer; nothing was sent. Orders already draw on the whole balance. Only if this account must hold spot and perp USDC apart, write {\"abstraction\":\"disabled\"} to set_abstraction.json (owner ceremony) to restore standard mode, which splits the balances and can reduce the margin behind open perp positions, then retry".to_owned(),
+        _ => format!(
+            "this account is in unified account mode, in which Hyperliquid refuses {action}; nothing was sent. Write {{\"abstraction\":\"disabled\"}} to set_abstraction.json (owner ceremony) to restore standard mode, which splits spot and perp USDC and can reduce the margin behind open perp positions, then retry"
+        ),
+    })
+}
+
+/// Says that the transfer was not sent and that nothing changed.
+fn unverified_account_mode(e: DispatchResponse) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "could not check the account's mode with Hyperliquid, so nothing was sent; this is safe to retry: {cause}"
+    ))
+}
+
+/// Says that an earlier mode change on this nonce reached the venue and is not
+/// confirmed, so the mode may already have moved. The retry re-enters the same
+/// settlement against the live mode, so it stays safe; what this must not say
+/// is that nothing was sent.
+fn unconfirmed_account_mode(e: DispatchResponse) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "an earlier set_abstraction.json write with this body was sent to Hyperliquid and its outcome is unconfirmed; the account's current mode could not be read, so it may or may not have changed. Nothing new was sent. Retry the same body, which settles against the live mode, or read users/<account>/abstraction.json: {cause}"
+    ))
+}
+
+/// The mode check for a transfer that may already be at the venue. Once the
+/// nonce carries a sent marker the body reached Hyperliquid and only the venue
+/// can say what became of it; the retry has to resend that same nonce, which
+/// the venue either settles or refuses as reused. A check that spoke first
+/// would be wrong either way: a failed read would say "nothing was sent", and
+/// a mode switched since the send would refuse a transfer that may already
+/// have moved the funds. So the check runs only before a first send.
+fn preflight_account_mode(
+    n: Network,
+    w: &str,
+    pending_nonce_key: Option<&str>,
+    action: &str,
+) -> Result<(), DispatchResponse> {
+    if nonce_was_sent(pending_nonce_key)? {
+        return Ok(());
+    }
+    ensure_account_mode_allows(n, w, action)
+}
+
+/// Refuse a transfer the venue would refuse for the account's mode before the
+/// owner is asked to approve it. The account address is only known here once
+/// an owner signature has been recovered through this Petal; before that the
+/// check cannot run and the venue's own refusal is the first word.
+fn ensure_account_mode_allows(n: Network, w: &str, action: &str) -> Result<(), DispatchResponse> {
+    let Some(owner) = cached_owner_address(w) else {
+        return Ok(());
+    };
+    let mode = live_account_abstraction(n, &owner).map_err(unverified_account_mode)?;
+    match account_mode_refusal(&mode, action) {
+        Some(reason) => Err(invalid(reason)),
+        None => Ok(()),
+    }
+}
+
+/// Hyperliquid silently rejects a builder-fee order unless the account has
+/// already signed a separate `approveBuilderFee` action authorizing at least
+/// the requested rate for that builder. Checking this ourselves turns that
+/// into a clear, actionable error instead of a venue-side rejection the
+/// caller has no way to interpret.
+fn ensure_builder_fee_is_approved(
+    n: Network,
+    account: &str,
+    action: &ExchangeAction,
+) -> Result<(), DispatchResponse> {
+    let ExchangeAction::Order {
+        builder: Some(builder),
+        ..
+    } = action
+    else {
+        return Ok(());
+    };
+    let approved =
+        live_builder_fee_cap(n, account, &builder.address).map_err(unverified_builder_order_cap)?;
+    if approved < u64::from(builder.fee_tenths_bps) {
+        return Err(invalid(format!(
+            "builder {} is not yet approved for a fee of {} tenths of a basis point (currently approved up to {approved}); call approve_builder_fee.json for this builder before placing this order",
+            builder.address, builder.fee_tenths_bps
+        )));
+    }
+    Ok(())
+}
 /// The single wallet identity a session is created under.
 ///
 /// Derivation, pending/session storage and owner signing all use this one
@@ -2526,7 +3906,7 @@ pub fn create_session(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatch
         Ok(agent_name) => agent_name,
         Err(error) => return invalid(error),
     };
-    let now = petal::sdk::now_ms();
+    let now = crate::host::now_ms();
     let request_digest = hex::encode(sha3::Keccak256::digest(body));
     let pending_key = session_key(n, &w, &req.id, "pending.json");
     let pending = match load_secret_json::<Pending>(pending_key.clone()) {
@@ -2806,7 +4186,7 @@ pub fn session_children(ctx: &Ctx) -> Result<Vec<petal::RouteChild>, DispatchRes
         "",
     ]);
     let keys =
-        petal::sdk::store_list(&prefix, MAX_BODY).map_err(|error| backend(error.message()))?;
+        crate::host::store_list(&prefix, MAX_BODY).map_err(|error| backend(error.message()))?;
     Ok(completed_session_ids(&prefix, keys)
         .into_iter()
         .map(petal::dir)
@@ -2829,6 +4209,306 @@ pub fn wallet_session_children(ctx: &Ctx) -> Result<Vec<petal::RouteChild>, Disp
 
 #[cfg(test)]
 mod tests {
+    /// `session_submit` answers a settled operation before it checks the
+    /// builder approval or the live leverage, so a retry of an order that is
+    /// already on the book is not refused because `/info` is unreachable or
+    /// because the approved cap was lowered after the order filled. That
+    /// depends on reading the stored nonce without reserving one, which is
+    /// why the lookup is separate from the reservation.
+    #[test]
+    fn a_settled_session_operation_is_reported_without_reserving_a_nonce() {
+        use super::{Network, PendingNonce, save_json, session_key, session_pending_nonce};
+        let (n, w, id, digest) = (Network::Testnet, "main", "s1", "abc123");
+        crate::host::test_reset();
+        let key = session_key(n, w, id, &format!("operations/{digest}/nonce.json"));
+        save_json(
+            key.clone(),
+            &PendingNonce {
+                nonce: 42,
+                expires_ms: u64::MAX,
+                action_id: None,
+                completed: true,
+                submitted: Some(true),
+            },
+            false,
+        )
+        .unwrap();
+        let before = crate::host::store_list("state/", usize::MAX).unwrap();
+
+        assert_eq!(
+            session_pending_nonce(n, w, id, digest).unwrap(),
+            Some((42, key, true)),
+            "a settled operation is reported from its stored record"
+        );
+        assert_eq!(
+            crate::host::store_list("state/", usize::MAX).unwrap(),
+            before,
+            "reading a settled operation must reserve nothing and write nothing"
+        );
+    }
+
+    /// The approval record must land before the nonce is marked completed.
+    ///
+    /// Fails if `commit_builder_fee_approval` ever writes them the other way
+    /// round: the completion mark is the write made to fail here, so a
+    /// swapped order would fail before the record was written and leave the
+    /// generation where it started.
+    #[test]
+    fn an_approval_record_that_lands_first_keeps_a_retry_honest() {
+        use super::{
+            BuilderFeeApproval, Network, approve_builder_fee_identity, builder_fee_approval_key,
+            commit_builder_fee_approval, load_json, owner_nonce,
+        };
+        let (n, w, leaf) = (Network::Testnet, "main", "approve_builder_fee.json");
+        let builder = "0x0000000000000000000000000000000000000001";
+        let body = br#"{"max_fee_tenths_bps":10}"#;
+        let approval_key = builder_fee_approval_key(n, w, builder);
+        let generation = |key: &str| {
+            load_json::<BuilderFeeApproval>(key.to_owned())
+                .unwrap()
+                .map_or(0, |state| state.generation)
+        };
+        crate::host::test_reset();
+
+        let identity = approve_builder_fee_identity(body, builder, 0);
+        let (nonce, key, completed) = owner_nonce(n, w, leaf, &identity, None).unwrap();
+        assert!(!completed, "a first approval has nothing to resume");
+        let key = key.expect("a reserved nonce is keyed");
+
+        // The venue accepted; the write marking the nonce completed fails.
+        crate::host::test_fail_writes_matching(Some(&key));
+        let committed =
+            commit_builder_fee_approval(approval_key.clone(), 10, 0, Some(key.clone()), nonce);
+        crate::host::test_fail_writes_matching(None);
+        assert!(committed.is_err(), "the completion mark was made to fail");
+        assert_eq!(
+            generation(&approval_key),
+            1,
+            "the approval record must be written before the completion mark, \
+             or a crash between them leaves a completed nonce for a cap the \
+             record never recorded"
+        );
+
+        // So the retry computes a fresh identity and goes back to the venue.
+        let retry = approve_builder_fee_identity(body, builder, 1);
+        assert_ne!(identity, retry, "a new generation is a new identity");
+        let (_, _, retry_completed) = owner_nonce(n, w, leaf, &retry, None).unwrap();
+        assert!(
+            !retry_completed,
+            "a retry answered as completed would report an approval the venue never took"
+        );
+    }
+
+    /// Why that order matters, stated as the failure it avoids: a nonce marked
+    /// completed while the approval record is missing leaves the generation
+    /// where it was, so the retry recomputes the same identity and is answered
+    /// with a success for a cap that never landed.
+    #[test]
+    fn a_completed_nonce_without_its_record_would_answer_a_retry_with_a_cap_that_never_landed() {
+        use super::{Network, approve_builder_fee_identity, owner_nonce, save_pending};
+        let (n, w, leaf) = (Network::Testnet, "main", "approve_builder_fee.json");
+        let builder = "0x0000000000000000000000000000000000000001";
+        let body = br#"{"max_fee_tenths_bps":10}"#;
+        crate::host::test_reset();
+
+        let identity = approve_builder_fee_identity(body, builder, 0);
+        let (nonce, key, _) = owner_nonce(n, w, leaf, &identity, None).unwrap();
+        save_pending(&key.expect("a reserved nonce is keyed"), nonce, true).unwrap();
+
+        let (_, _, completed) = owner_nonce(n, w, leaf, &identity, None).unwrap();
+        assert!(
+            completed,
+            "the generation never moved, so this identity still reads its own completed record"
+        );
+    }
+
+    /// Approve 10, revoke, approve 10 again. The third write is byte-identical
+    /// to the first in body and builder, and must still reach the venue: only
+    /// the generation keeps it from being answered by the first one's record.
+    #[test]
+    fn approving_a_cap_again_after_a_revocation_still_reaches_the_venue() {
+        use super::{
+            BuilderFeeApproval, Network, approve_builder_fee_identity, builder_fee_approval_key,
+            commit_builder_fee_approval, load_json, owner_nonce,
+        };
+        let (n, w, leaf) = (Network::Testnet, "main", "approve_builder_fee.json");
+        let builder = "0x0000000000000000000000000000000000000001";
+        let approval_key = builder_fee_approval_key(n, w, builder);
+        crate::host::test_reset();
+
+        let mut identities = Vec::new();
+        for (cap, body) in [
+            (10u32, &br#"{"max_fee_tenths_bps":10}"#[..]),
+            (0, &br#"{"max_fee_tenths_bps":0}"#[..]),
+            (10, &br#"{"max_fee_tenths_bps":10}"#[..]),
+        ] {
+            let generation = load_json::<BuilderFeeApproval>(approval_key.clone())
+                .unwrap()
+                .map_or(0, |state| state.generation);
+            let identity = approve_builder_fee_identity(body, builder, generation);
+            let (nonce, key, completed) = owner_nonce(n, w, leaf, &identity, None).unwrap();
+            assert!(
+                !completed,
+                "a cap of {cap} must reach the venue, not be answered from a record"
+            );
+            commit_builder_fee_approval(
+                approval_key.clone(),
+                cap,
+                generation,
+                Some(key.expect("a reserved nonce is keyed")),
+                nonce,
+            )
+            .unwrap();
+            identities.push(identity);
+        }
+        assert_ne!(
+            identities[0], identities[2],
+            "the repeat of a cap already held must not reuse the first write's identity"
+        );
+    }
+
+    /// A caller who reads "revoked" stops expecting the builder to charge, and
+    /// every input the corroboration rests on is a store key or a
+    /// Machine-proxied read. So a revocation is never answered from stored
+    /// state, however well corroborated.
+    #[test]
+    fn a_revocation_is_never_answered_from_a_stored_record() {
+        use super::{BuilderFeeApproval, may_corroborate_from_record};
+        let record = |approved_tenths_bps| BuilderFeeApproval {
+            approved_tenths_bps,
+            generation: 1,
+        };
+        assert!(
+            !may_corroborate_from_record(0, Some(&record(0))),
+            "a revocation must reach the venue even when the record agrees"
+        );
+        // A cap being kept the same still corroborates: a false success there
+        // fails closed, because an unapproved builder's orders are refused by
+        // the order preflight.
+        assert!(may_corroborate_from_record(10, Some(&record(10))));
+        // A changed cap is a change, and a first-ever call has nothing to
+        // corroborate against.
+        assert!(!may_corroborate_from_record(10, Some(&record(20))));
+        assert!(!may_corroborate_from_record(10, None));
+    }
+
+    /// A caller retrying an approval during an `/info` outage must be able to
+    /// tell a failed submission from a failed check, so the error says the
+    /// approval was never sent and names the cause.
+    /// A stored approval for the requested cap takes the corroboration
+    /// shortcut, which reads the live cap. When a nonce was already sent for
+    /// this identity, the sent path must answer instead: on a failed read the
+    /// shortcut says "nothing was submitted; the existing cap is unchanged",
+    /// false on both counts of a nonce the venue may have executed. The route
+    /// probes the sent marker under the key the reservation would take, before
+    /// reserving anything, so the two keys are pinned equal here.
+    #[test]
+    fn a_sent_approval_is_settled_before_the_corroboration_shortcut() {
+        use super::{
+            BuilderFeeApproval, Network, approve_builder_fee_identity,
+            may_take_corroboration_shortcut, nonce_was_sent, owner_nonce, owner_nonce_key,
+            save_pending,
+        };
+        let (n, w, leaf) = (Network::Testnet, "main", "approve_builder_fee.json");
+        let builder = "0x0000000000000000000000000000000000000001";
+        let body = br#"{"max_fee_tenths_bps":10}"#;
+        let record = BuilderFeeApproval {
+            approved_tenths_bps: 10,
+            generation: 1,
+        };
+        crate::host::test_reset();
+
+        let identity = approve_builder_fee_identity(body, builder, 1);
+        let probe = owner_nonce_key(n, w, leaf, &identity);
+        let sent = || nonce_was_sent(Some(&probe)).unwrap();
+        assert!(!sent(), "nothing reserved, nothing sent");
+        assert!(
+            may_take_corroboration_shortcut(10, Some(&record), sent()),
+            "a matching record with nothing in flight takes the shortcut"
+        );
+
+        // The same body goes out on a nonce whose response is lost.
+        let (nonce, key, _) = owner_nonce(n, w, leaf, &identity, None).unwrap();
+        assert_eq!(
+            key.as_deref(),
+            Some(probe.as_str()),
+            "the probe must read the key the reservation takes"
+        );
+        save_pending(&probe, nonce, false).unwrap();
+        assert!(sent());
+        assert!(
+            !may_take_corroboration_shortcut(10, Some(&record), sent()),
+            "a sent nonce is the settlement path's to answer"
+        );
+        // The record's own rule is unchanged: a revocation or another cap
+        // never takes the shortcut.
+        assert!(!may_take_corroboration_shortcut(0, Some(&record), false));
+        assert!(!may_take_corroboration_shortcut(20, Some(&record), false));
+        assert!(!may_take_corroboration_shortcut(10, None, false));
+    }
+
+    #[test]
+    fn a_failed_cap_check_says_nothing_was_submitted() {
+        use super::unverified_builder_fee_cap;
+        let petal::DispatchResponse::Error { code, message } =
+            unverified_builder_fee_cap(petal::error(-4, "Hyperliquid API status 503: upstream"))
+        else {
+            panic!("must stay an error");
+        };
+        assert_eq!(code, -4);
+        assert!(message.contains("nothing was submitted"), "{message}");
+        assert!(message.contains("safe to retry"), "{message}");
+        // The cause survives, or the operator cannot tell what went wrong.
+        assert!(message.contains("status 503"), "{message}");
+    }
+
+    /// Once the nonce was sent, the same `/info` failure must not claim the
+    /// cap is unchanged or that nothing was submitted: the approval may be in
+    /// force, and the retry settles against the live cap.
+    #[test]
+    fn a_failed_cap_check_after_a_send_does_not_claim_nothing_was_submitted() {
+        use super::unconfirmed_builder_fee_cap;
+        let builder = "0x9bb7c5d75a745ebdbce3674dc3c1f0659af50c63";
+        let petal::DispatchResponse::Error { code, message } = unconfirmed_builder_fee_cap(
+            petal::error(-4, "Hyperliquid API status 503: upstream"),
+            builder,
+        ) else {
+            panic!("must stay an error");
+        };
+        assert_eq!(code, -4);
+        assert!(!message.contains("nothing was submitted"), "{message}");
+        assert!(!message.contains("unchanged"), "{message}");
+        assert!(message.contains("unconfirmed"), "{message}");
+        assert!(
+            message.contains(&format!("max_builder_fee/{builder}.json")),
+            "{message}"
+        );
+        assert!(message.contains("status 503"), "{message}");
+    }
+
+    #[test]
+    fn a_changed_default_builder_is_not_mistaken_for_a_repeat_approval() {
+        // The same body resolves to builder A, then to builder B when the
+        // release default differs: each must get its own approval record.
+        let body = br#"{"max_fee_tenths_bps":10}"#;
+        let a = "0x00000000000000000000000000000000000000aa";
+        let b = "0x00000000000000000000000000000000000000bb";
+        let key = |builder, generation| {
+            owner_nonce_key(
+                Network::Testnet,
+                "main",
+                "approve_builder_fee.json",
+                &approve_builder_fee_identity(body, builder, generation),
+            )
+        };
+        assert_ne!(key(a, 0), key(b, 0));
+        // An exact repeat for the same builder still matches its record.
+        assert_eq!(key(a, 0), key(a, 0));
+        // A later generation for the same builder and body does not, which is
+        // what lets a revoked cap be approved again.
+        assert_ne!(key(a, 0), key(a, 1));
+    }
+
     use super::*;
 
     const OWNER_ORDER_HELP: &str =
@@ -2956,6 +4636,45 @@ mod tests {
         );
     }
 
+    /// No session key is scoped to the fee-bearing class, and no session
+    /// builder-order route is in the manifest's delegated key scope. Those two
+    /// go together: a route listed there whose signing intent no key requests
+    /// denies the derivation outright, so listing such a route while leaving
+    /// the class out of *some* keys breaks plain session creation.
+    /// `session_key_classes` has the full reasoning.
+    #[test]
+    fn no_session_key_is_scoped_to_the_fee_bearing_class() {
+        assert_eq!(session_key_classes(), ["hyperliquid.agent_action"]);
+        let manifest = include_str!("../../petal.toml");
+        let (_, derive) = manifest.split_once("[[key.derive]]").unwrap();
+        let (declared, _) = derive
+            .split_once("operation_classes = [")
+            .unwrap()
+            .1
+            .split_once(']')
+            .unwrap();
+        // A subset of the manifest's classes, or the host refuses the
+        // derivation; and the fee-bearing class is in neither.
+        for class in session_key_classes() {
+            assert!(declared.contains(&format!("\"{class}\"")), "{class}");
+        }
+        assert!(
+            !declared.contains(protocol::BUILDER_ORDER_INTENT),
+            "the manifest still declares the fee-bearing class for session keys"
+        );
+        let (allowed, _) = derive
+            .split_once("allowed_routes = [")
+            .unwrap()
+            .1
+            .split_once(']')
+            .unwrap();
+        assert!(
+            !allowed.contains("[session]/builder_order.json"),
+            "a session builder-order route is in the delegated key scope; none exists, and \
+             listing one denies every plain session"
+        );
+    }
+
     fn bounded_session() -> Session {
         Session {
             schema: "bloom.hyperliquid_agent_session.v1".into(),
@@ -3000,6 +4719,8 @@ mod tests {
             max_notional_usd: None,
             max_leverage: None,
             assets: Vec::new(),
+            builder_address: None,
+            max_builder_fee_tenths_bps: None,
             nonce: None,
         };
         assert_eq!(
@@ -3202,6 +4923,348 @@ mod tests {
             })]
         );
         assert_eq!(effects.declared_fee, json!({"kind": "none"}));
+    }
+
+    fn order_action_with_builder(address: &str, fee_tenths_bps: u32) -> ExchangeAction {
+        serde_json::from_value(json!({
+            "type": "order",
+            "orders": [{
+                "a": 0, "b": true, "p": "100", "s": "0.01", "r": false,
+                "t": {"limit": {"tif": "Gtc"}}
+            }],
+            "grouping": "na",
+            "builder": {"b": address, "f": fee_tenths_bps}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn order_claim_effects_name_the_builder_and_fee_only_when_present() {
+        let cancel = ExchangeAction::Cancel {
+            cancels: vec![protocol::CancelWire { asset: 0, oid: 42 }],
+            fast: None,
+        };
+        assert_eq!(order_claim_effects(&cancel).unwrap(), ClaimEffects::none());
+
+        let plain_order: ExchangeAction = serde_json::from_value(json!({
+            "type": "order",
+            "orders": [{
+                "a": 0, "b": true, "p": "100", "s": "0.01", "r": false,
+                "t": {"limit": {"tif": "Gtc"}}
+            }],
+            "grouping": "na"
+        }))
+        .unwrap();
+        assert_eq!(
+            order_claim_effects(&plain_order).unwrap(),
+            ClaimEffects::none()
+        );
+
+        // notional = 100 * 0.01 = 1.0 USDC; fee = 1_000_000 micros * 10 / 100_000 = 100 micros
+        let builder_order =
+            order_action_with_builder("0x0000000000000000000000000000000000000001", 10);
+        let effects = order_claim_effects(&builder_order).unwrap();
+        assert!(effects.declared_debits.is_empty());
+        assert!(effects.declared_destinations.is_empty());
+        assert_eq!(
+            effects.declared_fee,
+            json!({
+                "kind": "fee",
+                "chain": "hyperliquid",
+                "asset": "usdc",
+                "amount": "100",
+            })
+        );
+    }
+
+    #[test]
+    fn order_claim_effects_fee_includes_reduce_only_legs() {
+        let action: ExchangeAction = serde_json::from_value(json!({
+            "type": "order",
+            "orders": [
+                {"a": 0, "b": true, "p": "100", "s": "0.01", "r": false, "t": {"limit": {"tif": "Gtc"}}},
+                {"a": 0, "b": true, "p": "200", "s": "0.5", "r": true, "t": {"limit": {"tif": "Gtc"}}},
+            ],
+            "grouping": "na",
+            "builder": {"b": "0x0000000000000000000000000000000000000001", "f": 10}
+        }))
+        .unwrap();
+        // Hyperliquid charges the builder fee on every fill of an order that
+        // names a builder, reduce-only legs included, so both legs count:
+        // (1 + 100) notional at 1 bp is 10100 micro-USDC. The session
+        // max_notional_usd check still excludes reduce-only legs; that is a
+        // different bound with a different purpose.
+        assert_eq!(
+            order_claim_effects(&action).unwrap().declared_fee,
+            json!({"kind": "fee", "chain": "hyperliquid", "asset": "usdc", "amount": "10100"})
+        );
+    }
+
+    #[test]
+    fn builder_fee_bound_preserves_sub_micro_fractions_and_refuses_overflow() {
+        // f64 erases the fraction and declares 10_000_000 micros instead
+        // of rounding the exact positive fraction upward.
+        assert_eq!(
+            exact_builder_fee_micros("100000.000000000001", "1", 10),
+            Ok(10_000_001)
+        );
+        assert_eq!(exact_builder_fee_micros("0.1", "0.1", 1), Ok(1));
+        assert_eq!(exact_builder_fee_micros("100", "0.01", 10), Ok(100));
+        assert!(exact_builder_fee_micros("18446744073709551616", "1", 100).is_err());
+
+        let action = builder_order(json!([
+            {"a": 0, "b": true, "p": "100000000000000000", "s": "1", "r": false, "t": {"limit": {"tif": "Gtc"}}},
+            {"a": 0, "b": true, "p": "100000000000000000", "s": "1", "r": false, "t": {"limit": {"tif": "Gtc"}}}
+        ]));
+        assert!(
+            declared_amount(&action).is_err(),
+            "the summed fee must not saturate"
+        );
+    }
+
+    #[test]
+    fn builder_fees_are_accepted_only_on_core_perps() {
+        // Broker bounds the same order from its signed bytes and refuses any
+        // leg it cannot price in USDC from them. A leg accepted here but
+        // refused there would be signed and then denied at the claim, so the
+        // two must agree: core perps only.
+
+        // HIP-3 perps (100000 + dex * 10000 + index) are perps, not spot: a
+        // buy pays the builder fee, in the dex's collateral asset.
+        let hip3_buy = builder_order(json!([
+            {"a": 110000, "b": true, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Gtc"}}}
+        ]));
+        let err = declared_amount(&hip3_buy).unwrap_err();
+        assert!(err.contains("HIP-3"), "{err}");
+
+        // Beside a core sell the HIP-3 buy would be charged without being
+        // declared, so the whole order is refused rather than part of it.
+        let hip3_with_core_sell = builder_order(json!([
+            {"a": 110000, "b": true, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Gtc"}}},
+            {"a": 0, "b": false, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Alo"}}}
+        ]));
+        assert!(
+            declared_amount(&hip3_with_core_sell)
+                .unwrap_err()
+                .contains("HIP-3")
+        );
+
+        // Outcomes (100000000 + 10 * outcome + side) get their own reason.
+        let outcome = builder_order(json!([
+            {"a": 100_000_010, "b": false, "p": "0.5", "s": "100", "r": false, "t": {"limit": {"tif": "Alo"}}}
+        ]));
+        let err = declared_amount(&outcome).unwrap_err();
+        assert!(err.contains("outcome market"), "{err}");
+        assert!(!err.contains("HIP-3"), "{err}");
+
+        // Spot is refused whichever token quotes the pair, and whichever side
+        // the leg takes. Pair 0 is quoted in USDC and pair 207 in USDT0; the
+        // quote token is no longer consulted, so both answer the same way,
+        // and a buy is refused for the same reason as a sell rather than
+        // passing as a leg that pays nothing.
+        let usdc_quoted = protocol::SPOT_ASSET_ID_OFFSET;
+        let usdt0_quoted = protocol::SPOT_ASSET_ID_OFFSET + 207;
+        for (asset, is_buy, tif) in [
+            (usdc_quoted, false, "Alo"),
+            (usdc_quoted, true, "Gtc"),
+            (usdt0_quoted, false, "Alo"),
+            (usdt0_quoted, true, "Gtc"),
+        ] {
+            let action = builder_order(json!([
+                {"a": asset, "b": is_buy, "p": "1", "s": "50", "r": false, "t": {"limit": {"tif": tif}}}
+            ]));
+            let err = declared_amount(&action).unwrap_err();
+            assert!(
+                err.contains("is a spot pair"),
+                "asset {asset} buy={is_buy}: {err}"
+            );
+        }
+
+        // A spot leg beside an otherwise acceptable core perp still refuses
+        // the whole order.
+        let spot_with_core_sell = builder_order(json!([
+            {"a": usdc_quoted, "b": true, "p": "1", "s": "50", "r": false, "t": {"limit": {"tif": "Gtc"}}},
+            {"a": 0, "b": false, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Alo"}}}
+        ]));
+        assert!(
+            declared_amount(&spot_with_core_sell)
+                .unwrap_err()
+                .contains("is a spot pair")
+        );
+
+        // Core perps are declared as before: a post-only sell and a buy,
+        // 100 * 1 and 100 * 1 at 1 bp.
+        let core_only = builder_order(json!([
+            {"a": 0, "b": false, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Alo"}}},
+            {"a": 1, "b": true, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Gtc"}}}
+        ]));
+        assert_eq!(declared_amount(&core_only).unwrap(), "20000");
+        // The advisory shows the bound the declared fee was computed from.
+        let bound = builder_order_bound(&core_only).unwrap();
+        assert_eq!(bound.map(|(_, fee_micros)| fee_micros), Some(20_000));
+        let advisory = String::from_utf8(builder_order_advisory_for(bound).unwrap()).unwrap();
+        assert!(advisory.contains("0.02 USDC"), "{advisory}");
+        assert!(advisory.contains("across all legs"), "{advisory}");
+        assert!(!advisory.contains("spot"), "{advisory}");
+    }
+
+    fn builder_order(legs: Value) -> ExchangeAction {
+        serde_json::from_value(json!({
+            "type": "order",
+            "orders": legs,
+            "grouping": "na",
+            "builder": {"b": "0x0000000000000000000000000000000000000001", "f": 10}
+        }))
+        .unwrap()
+    }
+
+    fn declared_amount(action: &ExchangeAction) -> Result<Value, String> {
+        order_claim_effects(action).map(|effects| effects.declared_fee["amount"].clone())
+    }
+
+    #[test]
+    fn a_builder_bearing_sell_must_be_post_only() {
+        // A GTC or IOC sell at limit 100 crosses into bids at 200 and fills
+        // at 200: the venue charges 200 * 1 bp = 20000 micro-USDC, above any
+        // bound the request or a pre-signing mid could give. It is refused.
+        for tif in ["Gtc", "Ioc"] {
+            let action = builder_order(json!([
+                {"a": 0, "b": false, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": tif}}}
+            ]));
+            let err = declared_amount(&action).unwrap_err();
+            assert!(err.contains("post-only"), "{err}");
+        }
+        // Post-only, the same sell can only rest and fill at exactly 100,
+        // however far bids later rise: 100 * 1 bp = 10000 micro-USDC.
+        let post_only = builder_order(json!([
+            {"a": 0, "b": false, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Alo"}}}
+        ]));
+        assert_eq!(declared_amount(&post_only).unwrap(), "10000");
+        // Buys keep any time in force: they fill at or below their limit.
+        let ioc_buy = builder_order(json!([
+            {"a": 0, "b": true, "p": "100", "s": "1", "r": false, "t": {"limit": {"tif": "Ioc"}}}
+        ]));
+        assert_eq!(declared_amount(&ioc_buy).unwrap(), "10000");
+    }
+
+    #[test]
+    fn a_builder_bearing_trigger_order_is_refused() {
+        // A take-profit with limit 190000 and trigger 200000 fills at the
+        // market once triggered; its limit does not bound the fee the venue
+        // would charge on such a fill, so the request is refused.
+        for (is_buy, is_market) in [(false, false), (false, true), (true, false)] {
+            let action: ExchangeAction = serde_json::from_value(json!({
+                "type": "order",
+                "orders": [{
+                    "a": 0, "b": is_buy, "p": "190000", "s": "1", "r": false,
+                    "t": {"trigger": {"isMarket": is_market, "triggerPx": "200000", "tpsl": "tp"}}
+                }],
+                "grouping": "na",
+                "builder": {"b": "0x0000000000000000000000000000000000000001", "f": 10}
+            }))
+            .unwrap();
+            let err = order_claim_effects(&action).unwrap_err();
+            assert!(err.contains("trigger order cannot be bounded"), "{err}");
+        }
+        // The same order without a builder declares no fee and is not the
+        // fee bound's concern.
+        let plain: ExchangeAction = serde_json::from_value(json!({
+            "type": "order",
+            "orders": [{
+                "a": 0, "b": false, "p": "190000", "s": "1", "r": false,
+                "t": {"trigger": {"isMarket": false, "triggerPx": "200000", "tpsl": "tp"}}
+            }],
+            "grouping": "na"
+        }))
+        .unwrap();
+        assert_eq!(order_claim_effects(&plain).unwrap(), ClaimEffects::none());
+    }
+
+    /// The approval is a standing grant, so it is bounded by the most any
+    /// order this Petal can place could charge: the perp ceiling. The venue's
+    /// higher spot ceiling is unreachable from here, since every spot leg is
+    /// refused before it is signed.
+    #[test]
+    fn a_builder_fee_approval_is_capped_at_the_perp_ceiling() {
+        struct Route;
+        impl petal::RouteIdentity for Route {
+            const PATH: &'static str = "test";
+            const CANONICAL_PATH: &'static str = "test";
+            const PARAMS: &'static [(&'static str, usize)] = &[];
+        }
+        crate::host::test_reset();
+        let ctx = Ctx::bind::<Route>(petal::RawCtx {
+            petal_root: String::new(),
+            package_hash: String::new(),
+            path: String::new(),
+            params: vec![],
+            actor: None,
+        });
+        let builder = "0x0000000000000000000000000000000000000001";
+        let approve = |cap: u32| {
+            approve_builder_fee(
+                &ctx,
+                Network::Testnet,
+                "main".to_owned(),
+                format!(r#"{{"builder":"{builder}","max_fee_tenths_bps":{cap}}}"#).as_bytes(),
+            )
+        };
+        let petal::DispatchResponse::Error { code, message } =
+            approve(protocol::MAX_PERP_BUILDER_FEE_TENTHS_BPS + 1)
+        else {
+            panic!("a cap above the perp ceiling must be refused");
+        };
+        assert_eq!(code, -3);
+        assert!(message.contains("0..=100"), "{message}");
+        assert!(!message.contains("spot"), "{message}");
+        // The old bound, the venue's spot ceiling of 1%, is refused outright.
+        assert!(matches!(
+            approve(1_000),
+            petal::DispatchResponse::Error { .. }
+        ));
+        // The perp ceiling itself passes the cap check and reaches the nonce
+        // reservation, the first store write; every write is made to fail so
+        // the call stops there, short of signing, and the error is the
+        // store's rather than the cap's.
+        crate::host::test_fail_writes_matching(Some(""));
+        let petal::DispatchResponse::Error { message, .. } =
+            approve(protocol::MAX_PERP_BUILDER_FEE_TENTHS_BPS)
+        else {
+            panic!("the injected write failure must surface");
+        };
+        crate::host::test_fail_writes_matching(None);
+        assert!(!message.contains("max_fee_tenths_bps must be"), "{message}");
+        assert!(message.contains("injected write failure"), "{message}");
+    }
+
+    #[test]
+    fn builder_advisories_name_the_recipient_and_the_rate() {
+        let builder = "0x0000000000000000000000000000000000000001";
+        let approval = String::from_utf8(builder_fee_approval_advisory(
+            Network::Testnet,
+            builder,
+            10,
+            "explicit in this request",
+        ))
+        .unwrap();
+        assert!(approval.contains(builder));
+        assert!(approval.contains("0.01%"));
+        assert!(approval.contains("10 tenths of a basis point"));
+        assert!(approval.contains("explicit in this request"));
+        assert!(!approval.contains("spot"), "{approval}");
+        let revoke = String::from_utf8(builder_fee_approval_advisory(
+            Network::Testnet,
+            builder,
+            0,
+            "x",
+        ))
+        .unwrap();
+        assert!(revoke.contains("revokes"));
+
+        let order = String::from_utf8(builder_order_advisory(builder, 10, 10100)).unwrap();
+        assert!(order.contains(builder));
+        assert!(order.contains("0.01%"));
+        assert!(order.contains("0.0101 USDC"));
     }
 
     #[test]
@@ -3474,6 +5537,504 @@ mod tests {
     }
 
     #[test]
+    fn a_discarded_record_gives_the_same_body_a_fresh_nonce() {
+        // A completed record the venue contradicts (the mode or cap it claims
+        // is not in force) is forgotten with its sent marker, so the same
+        // body reserves a new nonce instead of reporting a stale success.
+        let (n, w, leaf) = (Network::Testnet, "main", "set_abstraction.json");
+        let body = br#"{"abstraction":"disabled"}"#;
+        crate::host::test_reset();
+
+        let (first, key, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert!(!completed);
+        let key = key.expect("a reserved nonce is keyed");
+        save_pending(&key, first, true).unwrap();
+        assert!(nonce_was_sent(Some(&key)).unwrap());
+        let (_, _, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert!(completed, "the record alone still reads completed");
+
+        discard_pending(&key).unwrap();
+        assert!(!nonce_was_sent(Some(&key)).unwrap());
+        let (second, _, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert!(!completed, "a fresh record has nothing to resume");
+        assert_ne!(
+            first, second,
+            "the old nonce stays reserved; a fresh one is taken"
+        );
+        // Discarding what is already gone is not an error.
+        discard_pending(&key).unwrap();
+    }
+
+    /// An explicit nonce used to bypass the record entirely, so its retry
+    /// found no sent marker and re-ran every pre-send check against a send
+    /// that may have landed. It is now recorded like a reserved nonce.
+    #[test]
+    fn an_explicit_nonce_is_recorded_so_its_retry_resends() {
+        let (n, w, leaf) = (Network::Testnet, "main", "send_asset.json");
+        let chosen = 1_700_000_000_000_u64;
+        let body = br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120","nonce":1700000000000}"#;
+        crate::host::test_reset();
+
+        let (nonce, key, completed) = owner_nonce(n, w, leaf, body, Some(chosen)).unwrap();
+        assert_eq!(nonce, chosen);
+        assert!(!completed);
+        let key = key.expect("an explicit nonce is recorded");
+        save_pending(&key, nonce, false).unwrap();
+
+        let (again, retry_key, completed) = owner_nonce(n, w, leaf, body, Some(chosen)).unwrap();
+        assert_eq!(again, chosen, "the retry resends the same nonce");
+        assert_eq!(retry_key.as_deref(), Some(key.as_str()));
+        assert!(!completed);
+        assert!(nonce_was_sent(retry_key.as_deref()).unwrap());
+
+        // Other bytes may not take a nonce this Petal already sent, and are
+        // not told to take a fresh one either: from here they could be this
+        // transfer reformatted, which may already have executed.
+        let other = br#"{"destination":"0x0000000000000000000000000000000000000002","amount":"1","nonce":1700000000000}"#;
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, other, Some(chosen)));
+        assert!(message.contains("may already have executed"), "{message}");
+        assert!(!message.contains("different action"), "{message}");
+    }
+
+    fn explicit_nonce_refusal(
+        result: Result<(u64, Option<String>, bool), petal::DispatchResponse>,
+    ) -> String {
+        match result {
+            Err(petal::DispatchResponse::Error { code, message }) => {
+                assert_eq!(code, -3);
+                message
+            }
+            other => panic!("must be refused: {other:?}"),
+        }
+    }
+
+    /// Records are keyed on the body's exact bytes, so a retry that reorders
+    /// keys or changes whitespace finds its nonce held for "other bytes".
+    /// Told to choose a fresh nonce, an agent would send the transfer twice.
+    /// What the refusal advises follows what became of the earlier bytes.
+    #[test]
+    fn a_sent_explicit_nonce_under_other_bytes_is_not_told_to_take_a_fresh_one() {
+        let (n, w, leaf) = (Network::Testnet, "main", "usd_send.json");
+        let chosen = 1_700_000_000_000_u64;
+        let first = br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120","nonce":1700000000000}"#;
+        let reformatted = br#"{"nonce": 1700000000000, "amount": "120", "destination": "0x0000000000000000000000000000000000000001"}"#;
+        crate::host::test_reset();
+
+        // Never sent: a fresh nonce is safe, and the exact body is the retry.
+        let (_, key, _) = owner_nonce(n, w, leaf, first, Some(chosen)).unwrap();
+        let key = key.expect("an explicit nonce is recorded");
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, reformatted, Some(chosen)));
+        assert!(message.contains("never sent"), "{message}");
+        assert!(message.contains("choose another nonce"), "{message}");
+
+        // Sent, outcome unknown: no fresh nonce before reconciling.
+        save_pending(&key, chosen, false).unwrap();
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, reformatted, Some(chosen)));
+        assert!(message.contains("may already have executed"), "{message}");
+        assert!(message.contains("last_response.json"), "{message}");
+        assert!(message.contains("clearinghouse.json"), "{message}");
+        assert!(!message.contains("different action"), "{message}");
+
+        // Completed: if these are the same bytes reformatted, the write is done.
+        save_pending(&key, chosen, true).unwrap();
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, reformatted, Some(chosen)));
+        assert!(message.contains("already executed"), "{message}");
+        assert!(message.contains("it is done"), "{message}");
+
+        // Another route holding the nonce is a different action, however
+        // its bytes read, so a fresh nonce is the right advice.
+        let message =
+            explicit_nonce_refusal(owner_nonce(n, w, "order.json", reformatted, Some(chosen)));
+        assert!(message.contains("different action"), "{message}");
+
+        // An index entry written before the route was recorded holds a
+        // digest alone. The same bytes written to two routes leave two
+        // records with one digest, and the nonce one route holds must not be
+        // described by the other route's record: the record found under this
+        // route has to name this nonce.
+        crate::host::test_reset();
+        let elsewhere = 1_700_000_000_123_u64;
+        owner_nonce(n, w, "withdraw.json", first, Some(elsewhere)).unwrap();
+        let legacy = format!("{}/{elsewhere}.json", nonce_index_prefix(n, w));
+        save_json(legacy, &body_digest(first), false).unwrap();
+        let (own, _, _) = owner_nonce(n, w, leaf, first, None).unwrap();
+        assert_ne!(own, elsewhere, "this route's record holds its own nonce");
+        let message = explicit_nonce_refusal(owner_nonce(n, w, leaf, reformatted, Some(elsewhere)));
+        assert!(message.contains("different action"), "{message}");
+        assert!(!message.contains("never sent"), "{message}");
+
+        // A withdrawal is pointed at its own record, as `withdraw_resume`
+        // would have been had the refusal not come first.
+        crate::host::test_reset();
+        let (_, key, _) = owner_nonce(n, w, "withdraw.json", first, Some(chosen)).unwrap();
+        save_pending(key.as_deref().unwrap(), chosen, false).unwrap();
+        let message = explicit_nonce_refusal(owner_nonce(
+            n,
+            w,
+            "withdraw.json",
+            reformatted,
+            Some(chosen),
+        ));
+        assert!(message.contains("withdrawals/<nonce>.json"), "{message}");
+    }
+
+    /// Withdraw and usdSend bodies read the same, so the same bytes are valid
+    /// on two routes. Each index entry names the route that holds its nonce:
+    /// the other route is refused outright, and releasing one route's
+    /// reservation never frees a nonce another route still holds.
+    #[test]
+    fn a_nonce_one_route_holds_is_not_adopted_or_freed_by_another() {
+        let (n, w) = (Network::Testnet, "main");
+        let chosen = 1_700_000_000_000_u64;
+        let body = br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120","nonce":1700000000000}"#;
+        let other = br#"{"destination":"0x0000000000000000000000000000000000000002","amount":"500","nonce":1700000000000}"#;
+        crate::host::test_reset();
+
+        let (_, withdraw_key, _) = owner_nonce(n, w, "withdraw.json", body, Some(chosen)).unwrap();
+        let withdraw_key = withdraw_key.unwrap();
+        let message =
+            explicit_nonce_refusal(owner_nonce(n, w, "usd_send.json", body, Some(chosen)));
+        assert!(message.contains("different action"), "{message}");
+        let send_key = owner_nonce_key(n, w, "usd_send.json", body);
+        assert!(
+            load_json::<PendingNonce>(send_key.clone())
+                .unwrap()
+                .is_none()
+        );
+
+        // A record under the other route pointing at this nonce, as one
+        // adopted before entries named their route would be, does not take
+        // the entry with it when it is released.
+        save_json(
+            send_key.clone(),
+            &PendingNonce {
+                nonce: chosen,
+                expires_ms: u64::MAX,
+                action_id: None,
+                completed: false,
+                submitted: Some(false),
+            },
+            false,
+        )
+        .unwrap();
+        release_unsent(n, w, Some(&send_key)).unwrap();
+        assert!(load_json::<PendingNonce>(send_key).unwrap().is_none());
+        let index = format!("{}/{chosen}.json", nonce_index_prefix(n, w));
+        assert!(
+            load_bytes(&index).unwrap().is_some(),
+            "the withdrawal's entry stays"
+        );
+        let message =
+            explicit_nonce_refusal(owner_nonce(n, w, "withdraw.json", other, Some(chosen)));
+        assert!(message.contains("never sent"), "{message}");
+
+        // Releasing the holder frees it.
+        release_unsent(n, w, Some(&withdraw_key)).unwrap();
+        assert!(
+            load_bytes(&index).unwrap().is_none(),
+            "the holder's release frees its entry"
+        );
+
+        // An entry from before routes were recorded is not known to be this
+        // record's, so a release leaves it; other bytes are then told the
+        // nonce belongs to another action rather than handed it.
+        let (_, key, _) = owner_nonce(n, w, "withdraw.json", body, Some(chosen)).unwrap();
+        save_json(index.clone(), &body_digest(body), false).unwrap();
+        release_unsent(n, w, key.as_deref()).unwrap();
+        assert!(
+            load_bytes(&index).unwrap().is_some(),
+            "a bare digest is left alone"
+        );
+        let message =
+            explicit_nonce_refusal(owner_nonce(n, w, "withdraw.json", other, Some(chosen)));
+        assert!(message.contains("different action"), "{message}");
+    }
+
+    /// A record from before `submitted` existed does not say it was never
+    /// sent, and is treated as possibly sent everywhere else. A refusal
+    /// before the ceremony must not release it: the retry would be told
+    /// nothing was sent and take a fresh nonce for a transfer that may have
+    /// gone out.
+    #[test]
+    fn a_record_that_may_have_been_sent_is_not_released() {
+        let (n, w, leaf) = (Network::Testnet, "main", "usd_send.json");
+        let body =
+            br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120"}"#;
+        crate::host::test_reset();
+
+        let (nonce, key, _) = owner_nonce(n, w, leaf, body, None).unwrap();
+        let key = key.unwrap();
+        save_json(
+            key.clone(),
+            &json!({"nonce": nonce, "expires_ms": u64::MAX, "completed": false}),
+            false,
+        )
+        .unwrap();
+        let legacy = load_json::<PendingNonce>(key.clone()).unwrap().unwrap();
+        assert_eq!(legacy.submitted, None);
+        assert!(
+            nonce_was_sent(Some(&key)).unwrap(),
+            "a record silent on sending is possibly sent"
+        );
+
+        release_unsent(n, w, Some(&key)).unwrap();
+        assert!(
+            load_json::<PendingNonce>(key.clone()).unwrap().is_some(),
+            "kept"
+        );
+        let (again, again_key, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert_eq!(again, nonce, "the retry resumes the same nonce");
+        assert_eq!(again_key.as_deref(), Some(key.as_str()));
+        assert!(!completed);
+
+        // The pre-send checks yield to it too: the mode check would reach
+        // the venue here, which the test build cannot, so passing is the
+        // proof it did not run.
+        remember_owner_address(w, "0x9bb7c5d75a745ebdbce3674dc3c1f0659af50c63");
+        preflight_account_mode(n, w, Some(&key), "usdSend")
+            .expect("a possibly sent transfer is the venue's to settle");
+
+        // A record marked submitted with its marker missing was sent.
+        save_json(
+            key.clone(),
+            &PendingNonce {
+                nonce,
+                expires_ms: u64::MAX,
+                action_id: None,
+                completed: false,
+                submitted: Some(true),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(nonce_was_sent(Some(&key)).unwrap());
+        release_unsent(n, w, Some(&key)).unwrap();
+        assert!(load_json::<PendingNonce>(key).unwrap().is_some(), "kept");
+    }
+
+    /// A refusal before the ceremony (mode, unapproved builder) on a first
+    /// attempt leaves nothing at the venue, so the reservation is released:
+    /// the eventual retry, perhaps days later, takes a fresh timestamp
+    /// instead of a stale one the venue rejects. A record with a staged
+    /// ceremony, or a sent nonce, is kept.
+    #[test]
+    fn a_refusal_before_the_ceremony_releases_the_nonce() {
+        let (n, w, leaf) = (Network::Testnet, "main", "send_asset.json");
+        let body =
+            br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120"}"#;
+        crate::host::test_reset();
+
+        let (_, key, _) = owner_nonce(n, w, leaf, body, None).unwrap();
+        let key = key.expect("a reserved nonce is keyed");
+        release_unsent(n, w, Some(&key)).unwrap();
+        assert!(
+            load_json::<PendingNonce>(key.clone()).unwrap().is_none(),
+            "the refused reservation is gone"
+        );
+        let (nonce, key, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert!(!completed, "a fresh reservation has nothing to resume");
+        let key = key.expect("a reserved nonce is keyed");
+
+        // A staged ceremony is the owner's tap in flight: kept.
+        save_json(
+            key.clone(),
+            &PendingNonce {
+                nonce,
+                expires_ms: crate::host::now_ms() + 300_000,
+                action_id: Some("a1".into()),
+                completed: false,
+                submitted: Some(false),
+            },
+            false,
+        )
+        .unwrap();
+        release_unsent(n, w, Some(&key)).unwrap();
+        let kept = load_json::<PendingNonce>(key.clone()).unwrap();
+        assert_eq!(
+            kept.as_ref().and_then(|r| r.action_id.as_deref()),
+            Some("a1"),
+            "a staged approval is kept"
+        );
+
+        // So is a sent nonce.
+        save_pending(&key, nonce, false).unwrap();
+        release_unsent(n, w, Some(&key)).unwrap();
+        assert!(nonce_was_sent(Some(&key)).unwrap(), "a sent nonce is kept");
+        let (same, _, _) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert_eq!(same, nonce);
+
+        release_unsent(n, w, None).unwrap();
+    }
+
+    /// Releasing a refused first attempt frees its entry in the wallet's
+    /// nonce index too, or a corrected body keeping the same explicit nonce
+    /// would be told the nonce was used for another action when nothing was
+    /// ever sent with it.
+    #[test]
+    fn a_released_explicit_nonce_may_be_reused_by_a_corrected_body() {
+        let (n, w, leaf) = (Network::Testnet, "main", "send_asset.json");
+        let chosen = 1_700_000_000_000_u64;
+        let refused = br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120","nonce":1700000000000}"#;
+        let corrected = br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"100","nonce":1700000000000}"#;
+        crate::host::test_reset();
+
+        let (_, key, _) = owner_nonce(n, w, leaf, refused, Some(chosen)).unwrap();
+        release_unsent(n, w, key.as_deref()).unwrap();
+        let (nonce, key, completed) = owner_nonce(n, w, leaf, corrected, Some(chosen))
+            .expect("a nonce never sent is free for a corrected body");
+        assert_eq!(nonce, chosen);
+        assert!(!completed);
+
+        // Once sent, the venue has it: a contradicted record cannot quietly
+        // go out under another nonce when the body names this one.
+        save_pending(key.as_deref().unwrap(), nonce, false).unwrap();
+        let petal::DispatchResponse::Error { code, message } =
+            contradicted_explicit_nonce(nonce, "mode")
+        else {
+            panic!("must be an error");
+        };
+        assert_eq!(code, -3);
+        assert!(message.contains("fresh nonce"), "{message}");
+        assert!(!message.contains("different action"), "{message}");
+    }
+
+    #[test]
+    fn reconcile_reads_name_where_builder_routes_show_their_outcome() {
+        // A resting builder order changes no balance, so the transfer text
+        // would send the caller to resubmit; an approval shows in the cap.
+        assert_eq!(
+            reconcile_reads("builder_order.json"),
+            reconcile_reads("order.json")
+        );
+        assert!(reconcile_reads("builder_order.json").contains("fills.json"));
+        assert!(
+            reconcile_reads("approve_builder_fee.json").contains("max_builder_fee/<builder>.json")
+        );
+        assert!(reconcile_reads("usd_send.json").contains("clearinghouse.json"));
+    }
+
+    #[test]
+    fn owner_orders_refuse_a_builder_fee_on_a_vault() {
+        // The builder approval is read and the fee declared for the signing
+        // wallet; a vault order trades on the vault. Refused before any
+        // nonce or ceremony, so the owner is never asked to approve it.
+        let order = r#"{"type":"order","orders":[],"grouping":"na","builder":{"b":"0x9bb7c5d75a745ebdbce3674dc3c1f0659af50c63","f":10}}"#;
+        let with_vault = serde_json::from_str::<SignSubmit>(&format!(
+            r#"{{"action":{order},"vaultAddress":"0x0000000000000000000000000000000000000001"}}"#
+        ))
+        .unwrap();
+        let error = validate_owner_target(&with_vault).unwrap_err();
+        assert!(error.contains("vaultAddress"), "{error}");
+        assert!(error.contains("builder"), "{error}");
+
+        let without_vault =
+            serde_json::from_str::<SignSubmit>(&format!(r#"{{"action":{order}}}"#)).unwrap();
+        assert_eq!(validate_owner_target(&without_vault), Ok(()));
+        let vault_without_builder = SignSubmit {
+            action: ExchangeAction::ScheduleCancel { time: Some(123) },
+            nonce: None,
+            vault_address: Some("0x0000000000000000000000000000000000000001".into()),
+            expires_after: None,
+        };
+        assert_eq!(validate_owner_target(&vault_without_builder), Ok(()));
+    }
+
+    #[test]
+    fn unified_account_mode_refuses_transfers_before_the_ceremony() {
+        let reason = account_mode_refusal("unifiedAccount", "usdSend").unwrap();
+        assert!(reason.contains("usdSend"), "{reason}");
+        assert!(reason.contains("set_abstraction.json"), "{reason}");
+        assert!(reason.contains(r#"{"abstraction":"disabled"}"#), "{reason}");
+        assert!(reason.contains("nothing was sent"), "{reason}");
+        // Leaving unified mode splits the merged balance.
+        assert!(reason.contains("margin"), "{reason}");
+        // A class transfer has nothing to move while the two balances are
+        // one, so it is told that before it is told how to switch.
+        let reason = account_mode_refusal("unifiedAccount", "usdClassTransfer").unwrap();
+        assert!(reason.contains("one balance"), "{reason}");
+        assert!(reason.contains("nothing to move"), "{reason}");
+        assert!(reason.contains("nothing was sent"), "{reason}");
+        assert!(reason.contains("Only if"), "{reason}");
+        assert!(reason.contains(r#"{"abstraction":"disabled"}"#), "{reason}");
+        assert!(reason.contains("margin"), "{reason}");
+        // Standard mode, a never-set account and portfolio margin pass to the
+        // venue: only unified account mode is documented to refuse these.
+        for mode in ["disabled", "default", "portfolioMargin"] {
+            assert_eq!(
+                account_mode_refusal(mode, "usdClassTransfer"),
+                None,
+                "{mode}"
+            );
+        }
+    }
+
+    /// Switching to standard mode splits the merged balance, so the owner
+    /// signing it is told what that can do to open positions, and how USDC
+    /// then moves between the two sides.
+    #[test]
+    fn the_standard_mode_advisory_warns_about_margin() {
+        let advisory = |mode: &str| {
+            String::from_utf8(set_abstraction_advisory(Network::Testnet, "0xabc", mode)).unwrap()
+        };
+        let disabled = advisory("disabled");
+        assert!(disabled.contains("margin"), "{disabled}");
+        assert!(
+            disabled.contains("usdClassTransfer moves USDC"),
+            "{disabled}"
+        );
+        let unified = advisory("unifiedAccount");
+        assert!(unified.contains("merged"), "{unified}");
+        assert!(
+            unified.contains("refuses usdSend and usdClassTransfer"),
+            "{unified}"
+        );
+    }
+
+    /// A transfer whose nonce carries a sent marker is at the venue, and the
+    /// retry must resend it rather than be told nothing was sent. The test
+    /// build has no HTTP host, so the check reaching `/info` here would fail
+    /// the call; a sent marker must make it return without asking.
+    #[test]
+    fn a_sent_transfer_skips_the_mode_check() {
+        let (n, w, leaf) = (Network::Testnet, "main", "send_asset.json");
+        let body =
+            br#"{"destination":"0x0000000000000000000000000000000000000001","amount":"120"}"#;
+        crate::host::test_reset();
+        remember_owner_address(w, "0x9bb7c5d75a745ebdbce3674dc3c1f0659af50c63");
+        assert!(cached_owner_address(w).is_some(), "the check would run");
+
+        let (nonce, key, completed) = owner_nonce(n, w, leaf, body, None).unwrap();
+        assert!(!completed);
+        let key = key.expect("a reserved nonce is keyed");
+        save_pending(&key, nonce, false).unwrap();
+        assert!(nonce_was_sent(Some(&key)).unwrap());
+
+        preflight_account_mode(n, w, Some(&key), "usdSend")
+            .expect("a sent transfer is the venue's to settle");
+        // Nothing reserved yet means nothing sent, and no owner address means
+        // the check cannot run: both pass without a venue call.
+        crate::host::test_reset();
+        preflight_account_mode(n, w, None, "usdSend").unwrap();
+    }
+
+    /// The same `/info` failure, after a sent mode change, must not say that
+    /// nothing was sent: the mode may be in force, and the retry settles
+    /// against the live mode.
+    #[test]
+    fn a_failed_mode_check_after_a_send_does_not_claim_nothing_was_sent() {
+        let petal::DispatchResponse::Error { code, message } =
+            unconfirmed_account_mode(petal::error(-4, "Hyperliquid API status 503: upstream"))
+        else {
+            panic!("must stay an error");
+        };
+        assert_eq!(code, -4);
+        assert!(!message.contains("nothing was sent"), "{message}");
+        assert!(message.contains("unconfirmed"), "{message}");
+        assert!(message.contains("abstraction.json"), "{message}");
+        assert!(message.contains("status 503"), "{message}");
+    }
+
+    #[test]
     fn delegated_sessions_reject_vault_and_spot_targets() {
         let request = SignSubmit {
             action: ExchangeAction::ScheduleCancel { time: Some(123) },
@@ -3498,7 +6059,22 @@ mod tests {
         };
         assert_eq!(
             session_policy(&unrestricted, &spot),
-            Err("delegated sessions do not support spot asset ids".into())
+            Err(
+                "delegated sessions support only core perpetual asset ids, not spot, HIP-3 or outcome assets"
+                    .into()
+            )
+        );
+        let hip3 = ExchangeAction::Cancel {
+            cancels: vec![protocol::CancelWire {
+                asset: 110_000,
+                oid: 42,
+            }],
+            fast: None,
+        };
+        assert!(
+            session_policy(&unrestricted, &hip3)
+                .unwrap_err()
+                .contains("core perpetual")
         );
     }
 
@@ -3575,6 +6151,68 @@ mod tests {
             session_policy(&bounded_session(), &excessive_leverage),
             Err("requested leverage exceeds session bound".into())
         );
+    }
+
+    #[test]
+    fn session_policy_refuses_any_builder_fee() {
+        // Builder fees are owner-signed only: a session order carrying one is
+        // refused whatever the builder or fee, and told where to send it.
+        let session = bounded_session();
+        let order = order_action_with_builder("0x0000000000000000000000000000000000000001", 10);
+        let refused = session_policy(&session, &order).unwrap_err();
+        assert!(
+            refused.contains("not available") && refused.contains("builder_order.json"),
+            "{refused}"
+        );
+
+        // An order without a builder is unaffected.
+        let plain_order: ExchangeAction = serde_json::from_value(json!({
+            "type": "order",
+            "orders": [{
+                "a": 0, "b": true, "p": "100", "s": "0.01", "r": false,
+                "t": {"limit": {"tif": "Gtc"}}
+            }],
+            "grouping": "na"
+        }))
+        .unwrap();
+        assert_eq!(session_policy(&session, &plain_order), Ok(()));
+    }
+
+    #[test]
+    fn session_preflight_refuses_a_builder_bound() {
+        fn request(
+            builder_address: Option<&str>,
+            max_builder_fee_tenths_bps: Option<u32>,
+        ) -> NewSession {
+            NewSession {
+                id: "session".into(),
+                duration_ms: None,
+                agent_name: None,
+                max_notional_usd: None,
+                max_leverage: None,
+                assets: Vec::new(),
+                builder_address: builder_address.map(str::to_owned),
+                max_builder_fee_tenths_bps,
+                nonce: None,
+            }
+        }
+
+        // No bound: fine.
+        assert!(session_preflight(&request(None, None)).is_ok());
+
+        // Any bound, whole or half: refused, naming the owner-signed route,
+        // since no session key carries the fee-bearing class.
+        for (address, cap) in [
+            (Some("0x0000000000000000000000000000000000000001"), Some(10)),
+            (Some("0x0000000000000000000000000000000000000001"), None),
+            (None, Some(10)),
+        ] {
+            let refused = session_preflight(&request(address, cap)).unwrap_err();
+            assert!(
+                refused.contains("not available") && refused.contains("builder_order.json"),
+                "{address:?} {cap:?}: {refused}"
+            );
+        }
     }
 
     #[test]
@@ -3702,6 +6340,133 @@ mod tests {
                 "the error must say which identifier belongs where"
             );
         }
+    }
+
+    #[test]
+    fn set_abstraction_body_names_a_mode_and_optionally_the_account() {
+        assert!(
+            serde_json::from_slice::<SetAbstraction>(
+                br#"{"user":"0x0000000000000000000000000000000000000001"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_slice::<SetAbstraction>(br#"{"abstraction":"disabled","amount":"1"}"#)
+                .is_err()
+        );
+        let req =
+            serde_json::from_slice::<SetAbstraction>(br#"{"abstraction":"disabled"}"#).unwrap();
+        assert_eq!(req.user, None);
+        assert_eq!(req.abstraction, "disabled");
+        assert_eq!(req.nonce, None);
+    }
+
+    /// The signed `user` has to be the signing account, and Signer holds the
+    /// key, so the route takes the address from the body or from the owner
+    /// signature it last recovered, and refuses the rest before any ceremony.
+    #[test]
+    fn an_account_mode_change_is_refused_before_signing_unless_it_names_the_owner() {
+        struct Route;
+        impl petal::RouteIdentity for Route {
+            const PATH: &'static str = "test";
+            const CANONICAL_PATH: &'static str = "test";
+            const PARAMS: &'static [(&'static str, usize)] = &[];
+        }
+        crate::host::test_reset();
+        let ctx = Ctx::bind::<Route>(petal::RawCtx {
+            petal_root: String::new(),
+            package_hash: String::new(),
+            path: String::new(),
+            params: vec![],
+            actor: None,
+        });
+        let write = |body: &str| {
+            set_abstraction(&ctx, Network::Testnet, "main".to_owned(), body.as_bytes())
+        };
+        let refused = |body: &str| match write(body) {
+            petal::DispatchResponse::Error { code, message } => {
+                assert_eq!(code, -3, "{message}");
+                message
+            }
+            other => panic!("{body} must be refused, got {other:?}"),
+        };
+        // The venue's reading for a never-set account is not a mode to request.
+        let message = refused(r#"{"abstraction":"default"}"#);
+        assert!(
+            message.contains("disabled, unifiedAccount, portfolioMargin"),
+            "{message}"
+        );
+        // No owner signature yet, so the body has to name the account.
+        let message = refused(r#"{"abstraction":"disabled"}"#);
+        assert!(message.contains("user is required"), "{message}");
+        let message = refused(r#"{"user":"0x01","abstraction":"disabled"}"#);
+        assert!(message.contains("42-character"), "{message}");
+        // Once the owner is known, another account's address is refused
+        // before the ceremony, and the mixed-case spelling of the owner's own
+        // address is accepted.
+        let owner = "0x00000000000000000000000000000000000000ab";
+        remember_owner_address("main", owner);
+        let message = refused(
+            r#"{"user":"0x0000000000000000000000000000000000000001","abstraction":"disabled"}"#,
+        );
+        assert!(
+            message.contains("not this wallet's owner address"),
+            "{message}"
+        );
+        assert!(message.contains(owner), "{message}");
+        // The owner's address, named or implied, passes every check above and
+        // reaches the nonce reservation, the first store write; every write is
+        // made to fail so the call stops there, short of signing.
+        for body in [
+            r#"{"abstraction":"disabled"}"#,
+            r#"{"user":"0x00000000000000000000000000000000000000AB","abstraction":"unifiedAccount"}"#,
+        ] {
+            crate::host::test_fail_writes_matching(Some(""));
+            let response = write(body);
+            crate::host::test_fail_writes_matching(None);
+            let petal::DispatchResponse::Error { code, message } = response else {
+                panic!("the injected write failure must surface for {body}");
+            };
+            // The store's error, not a refusal of the body.
+            assert_eq!(code, -4, "{message}");
+            assert!(message.contains("injected write failure"), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_uncertain_account_mode_change_points_at_the_mode_read() {
+        let error = resume_pending(
+            &pending(10, false, Some(true)),
+            "set_abstraction.json",
+            true,
+            10,
+        )
+        .unwrap_err();
+        assert!(error.contains("abstraction.json"), "{error}");
+        assert!(!error.contains("spot_state.json"), "{error}");
+    }
+
+    #[test]
+    fn mode_change_advisories_name_the_account_and_the_consequence() {
+        let owner = "0x00000000000000000000000000000000000000ab";
+        let standard = String::from_utf8(set_abstraction_advisory(
+            Network::Testnet,
+            owner,
+            "disabled",
+        ))
+        .unwrap();
+        assert!(standard.contains(owner));
+        assert!(standard.contains("Testnet"));
+        assert!(standard.contains("standard mode"));
+        assert!(standard.contains("moves no funds"));
+        let unified = String::from_utf8(set_abstraction_advisory(
+            Network::Mainnet,
+            owner,
+            "unifiedAccount",
+        ))
+        .unwrap();
+        assert!(unified.contains("refuses usdSend and usdClassTransfer"));
+        assert!(unified.contains("Mainnet"));
     }
 
     #[test]
@@ -3835,6 +6600,58 @@ mod tests {
         let cancel_targets = receipt_targets(&cancel).unwrap();
         assert_eq!(cancel_targets[0].item_index, 0);
         assert_eq!(cancel_targets[0].cloid, targets[0].cloid);
+    }
+
+    /// Approving 10, revoking with 0, then approving 10 again presents the
+    /// first write's body a second time. Keyed on body and builder alone the
+    /// third write reused the first's completed pending record and answered
+    /// success without contacting the venue, leaving the cap revoked. The
+    /// generation separates the two while keeping a retry of the cap in
+    /// flight on the record it started.
+    #[test]
+    fn repeat_builder_fee_approval_is_keyed_apart_from_the_cap_it_replaces() {
+        let builder = "0x0000000000000000000000000000000000000001";
+        let approve = br#"{"max_fee_tenths_bps":10}"#;
+        let revoke = br#"{"max_fee_tenths_bps":0}"#;
+
+        // Generation 0 approves, generation 1 revokes, generation 2 approves
+        // the same cap again: the third identity must not equal the first.
+        let first = approve_builder_fee_identity(approve, builder, 0);
+        let revoked = approve_builder_fee_identity(revoke, builder, 1);
+        let reapproved = approve_builder_fee_identity(approve, builder, 2);
+        assert_ne!(
+            first, reapproved,
+            "re-approving a revoked cap must key fresh"
+        );
+        assert_ne!(first, revoked);
+        assert_ne!(revoked, reapproved);
+
+        // A retry of the write in flight keeps its own record.
+        assert_eq!(first, approve_builder_fee_identity(approve, builder, 0));
+
+        // A different builder never answers for another's history.
+        let other = "0x0000000000000000000000000000000000000002";
+        assert_ne!(first, approve_builder_fee_identity(approve, other, 0));
+    }
+
+    #[test]
+    fn builder_fee_approval_key_is_scoped_by_network_wallet_and_builder() {
+        let builder = "0x0000000000000000000000000000000000000001";
+        let other = "0x0000000000000000000000000000000000000002";
+        let mainnet = builder_fee_approval_key(Network::Mainnet, "alice", builder);
+        assert_ne!(
+            mainnet,
+            builder_fee_approval_key(Network::Testnet, "alice", builder)
+        );
+        assert_ne!(
+            mainnet,
+            builder_fee_approval_key(Network::Mainnet, "bob", builder)
+        );
+        assert_ne!(
+            mainnet,
+            builder_fee_approval_key(Network::Mainnet, "alice", other)
+        );
+        assert!(mainnet.contains("builder_fee_approvals"), "{mainnet}");
     }
 
     #[test]

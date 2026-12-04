@@ -3,7 +3,7 @@ petal::route_file!(
         .caps(&["bloom:http", "bloom:store", "bloom:sign"]),
     read: |_ctx: &petal::Ctx| {
         petal::read_json_value(&crate::serde_json::json!({
-            "description": "deprecated compatibility alias for usd_send.json; this submits Hyperliquid usdSend, not sendAsset"
+            "description": "deprecated compatibility alias for usd_send.json; this submits Hyperliquid usdSend, not sendAsset. Hyperliquid refuses this in unified account mode, which new accounts start in. Once an owner signature has taught this Petal the account's address it is refused here before any ceremony; before that, the venue's refusal comes after one. Read users/<account>/abstraction.json and write {\"abstraction\":\"disabled\",\"user\":\"<this account's address>\"} to set_abstraction.json first (user is required until this Petal has seen one of the wallet's owner signatures, and must be the signing account)"
         }))
     },
     write: |ctx: &petal::Ctx, body: &[u8]| {
