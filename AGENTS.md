@@ -29,7 +29,10 @@ leaf; stop a session by writing to the core
 approvals through Broker). A core stop leaves this Petal's `status.json` at
 `stopped: false`; `wallets/<w>/<index>/sessions/hyperliquid/<key-slot>/session.json`
 is authoritative, and `cancel_all`/`close_all` fall back to owner approval if
-the delegated key is stopped or expired.
+the delegated key is stopped or expired. Before upgrading from routes without
+`<index>`, reconcile pending operations on the old build, keep its package and
+records, check old withdrawal nonces before retrying, and revoke old venue
+agents before creating numbered sessions.
 
 Route files own their parameter parsing, `/info` request bodies, response
 projection, read descriptions, write-action compatibility, and endpoint
