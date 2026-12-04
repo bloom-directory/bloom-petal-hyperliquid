@@ -47,8 +47,17 @@ jobs:
       - name: Install component tools
         run: cargo install wasm-tools --version 1.249.0 --locked
 
-      - name: Install canonical Petal toolchain
-        run: cargo install --git https://github.com/bloom-directory/petal --rev 2beed2ff344ce2b0c112e07096027e1ae0404007 --locked bloom-petal-cli
+      - name: Read release packaging pins
+        id: release_pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          tooling_ref="$(sed -n 's/^[[:space:]]*petal-tooling-ref:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' .github/workflows/release.yml)"
+          route_count="$(sed -n 's/^[[:space:]]*expected-route-count:[[:space:]]*\([0-9][0-9]*\).*/\1/p' .github/workflows/release.yml)"
+          test -n "$tooling_ref" || { echo "missing petal-tooling-ref in .github/workflows/release.yml" >&2; exit 1; }
+          test -n "$route_count" || { echo "missing expected-route-count in .github/workflows/release.yml" >&2; exit 1; }
+          echo "tooling_ref=$tooling_ref" >> "$GITHUB_OUTPUT"
+          echo "route_count=$route_count" >> "$GITHUB_OUTPUT"
 
       - name: Build source package
         run: scripts/build.sh
@@ -57,7 +66,7 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: bloom-directory/petal
-          ref: 2beed2ff344ce2b0c112e07096027e1ae0404007
+          ref: ${{ steps.release_pins.outputs.tooling_ref }}
           path: .petal-tooling
           persist-credentials: false
 
@@ -72,10 +81,15 @@ jobs:
             -p bloom-petal-cli
           cp .petal-tooling/target/release/petal "$RUNNER_TEMP/petal"
           rm -rf .petal-tooling
-          "$RUNNER_TEMP/petal" package \
+          actual="$("$RUNNER_TEMP/petal" package \
             --root . \
             --out "$RUNNER_TEMP/hyperliquid-ci.petal.tar.gz" \
-            | jq -e '.routes == 73'
+            | jq -r '.routes')"
+          expected="${{ steps.release_pins.outputs.route_count }}"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "route count mismatch: expected $expected, got $actual" >&2
+            exit 1
+          fi
 
       - name: Check out exact Bloom package contract
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
