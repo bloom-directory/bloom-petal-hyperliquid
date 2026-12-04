@@ -19,12 +19,12 @@ Write to `mainnet/exchange/<w>/<i>/update_leverage.json`:
 
 Write to `mainnet/exchange/<w>/<i>/order.json` (read `order.json` for full field rules):
 ```json
-{"action":{"type":"order","orders":[{"a":1,"b":true,"p":"3200","s":"0.00015","r":false,"t":{"limit":{"tif":"Alo"}},"c":"0x0000000000000000000000000000a001"}],"grouping":"na"}}
+{"action":{"type":"order","orders":[{"a":1,"b":true,"p":"3200","s":"0.01","r":false,"t":{"limit":{"tif":"Alo"}},"c":"0x0000000000000000000000000000a001"}],"grouping":"na"}}
 ```
 - `a`: `asset_id` from `asset_contexts/<COIN>.json`.
 - `b`: `true` = buy/long, `false` = sell/short; `r`: reduce-only.
-- `p`: decimal string (<=5 sig figs, <=`6 - szDecimals` decimals for perps); `s`: coin size (not USD, <=`szDecimals` decimals).
-- `t`: `{"limit":{"tif":"Ioc"|"Gtc"|"Alo"}}` (`Ioc` crosses immediately).
+- `p`: decimal string (<=5 sig figs, <=`6 - szDecimals` decimals for perps); `s`: coin size (not USD, <=`szDecimals` decimals, >=$10 notional).
+- `t`: `{"limit":{"tif":"Ioc"|"Gtc"|"Alo"}}` (`Ioc` fills immediately only at a price that already crosses the book; `Alo` is post-only).
 - `c`: unique client order id (`0x` + 32 hex chars). Omit `nonce`; the Petal reserves and reuses it on retry.
 - Inspect the venue reply in `mainnet/exchange/<w>/<i>/last_response.json` and `mainnet/users/<0xAddress>/clearinghouse.json`.
 
