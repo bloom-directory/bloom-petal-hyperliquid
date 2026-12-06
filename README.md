@@ -30,5 +30,11 @@ Write to `mainnet/exchange/<w>/<i>/order.json` (read `order.json` for full field
 
 ## 4. Other exchange routes
 
-- `cancel.json`, `cancel_by_cloid.json`, `usd_send.json`, `usd_class_transfer.json`, `withdraw.json` (Arbitrum USDC withdrawal; status in `withdrawals/<nonce>.json`).
-- Delegated sessions: `mainnet/agent_sessions/<w>/<i>/`.
+- `cancel.json`, `cancel_by_cloid.json`, `usd_send.json`, `usd_class_transfer.json` (owner-only spot/perp USDC move, not in delegated sessions), `withdraw.json` (Arbitrum USDC withdrawal; reconcile `submitted` records in `withdrawals/<nonce>.json` instead of resubmitting).
+
+## 5. Delegated sessions
+
+- Path: `mainnet/agent_sessions/<w>/<i>/`. Create via `new.json` with a stable `id`; inspect via `status.json`, `last_response.json`, and `last_error.json`.
+- Cleanup uses extensionless leaves (`cancel_all`, `close_all`, no `.json`); both fall back to owner approval if the delegated key is stopped or expired.
+- No local `stop` leaf: stop via core `wallets/<w>/<i>/sessions/hyperliquid/<key-slot>/stop`. A core stop leaves this Petal's `status.json` at `stopped: false`; core `session.json` is authoritative.
+- Upgrading from routes without `<i>`: reconcile pending operations on the old build, keep its package and records, check old withdrawal nonces before retrying, and revoke old venue agents before creating numbered sessions.

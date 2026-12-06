@@ -3,7 +3,8 @@
 This package exposes Hyperliquid HyperCore reads, signed exchange actions,
 owner-approved USDC transfers/withdrawals, and bounded API-agent sessions under
 `petals/hyperliquid/`. Agent-facing usage and operating rules live in
-`README.md` and `AGENTS.md` (the only files Bloom serves at the Petal root).
+`README.md` (the only file Bloom serves at the Petal root; `AGENTS.md` is
+packaged for repo contributors and hidden from Petal listings and reads).
 
 All HTTP access, persistence, and signing are mediated by Bloom's triad
 authority path. Bounded agent private keys remain exclusively in Signer; the
@@ -73,8 +74,9 @@ bloom vfs ls /petals/hyperliquid/mainnet/exchange/main/0
 ```
 
 The Petal packager includes the repository-root `README.md` and `AGENTS.md`.
-Bloom serves these files at the Petal root automatically; they do not need
-WASM routes or entries in the guest root index.
+Bloom serves `README.md` at the Petal root automatically (and hides `AGENTS.md`
+from agent listings and reads); it does not need WASM routes or entries in the
+guest root index.
 
 ## Releases
 
