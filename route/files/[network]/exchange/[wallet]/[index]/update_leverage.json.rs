@@ -2,8 +2,18 @@ petal::route_file!(
     spec: petal::signing_write_spec("hyperliquid.update_leverage")
         .caps(&["bloom:http", "bloom:store", "bloom:sign"]),
     read: |_ctx: &petal::Ctx| {
+        let example = |raw: &str| crate::serde_json::from_str::<crate::serde_json::Value>(raw).unwrap_or_default();
         petal::read_json_value(&crate::serde_json::json!({
-            "description": "write a Hyperliquid update_leverage.json request; signed actions require Bloom approval"
+            "description": "Write one JSON object to set perp leverage (1..=50) for an asset. Signed actions require Bloom owner approval.",
+            "example": example(r#"{"action":{"type":"updateLeverage","asset":1,"isCross":true,"leverage":3}}"#),
+            "fields": {
+                "action": {
+                    "type": "required string: \"updateLeverage\"",
+                    "asset": "required perp asset_id from <network>/asset_contexts/<COIN>.json",
+                    "isCross": "required boolean: true for cross margin, false for isolated",
+                    "leverage": "required integer 1..=50 (bounded by asset maxLeverage)"
+                }
+            }
         }))
     },
     write: |ctx: &petal::Ctx, body: &[u8]| {
