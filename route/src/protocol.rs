@@ -329,8 +329,9 @@ pub fn is_outcome_asset(asset: u32) -> bool {
 /// Hyperliquid's venue-enforced builder fee ceiling for perpetual orders
 /// (0.1%), expressed in tenths of a basis point, the unit of `BuilderFee::f`.
 pub const MAX_PERP_BUILDER_FEE_TENTHS_BPS: u32 = 100;
-/// The operation class every builder-bearing order signs under, whether
-/// owner- or session-signed. It is the only class in this Petal whose claims
+/// The operation class every builder-bearing order signs under; only an
+/// owner signs one, since `session_policy` refuses a session order that
+/// carries a builder. It is the only class in this Petal whose claims
 /// declare a fee, so Bloom can enroll it as fee-bearing while
 /// `hyperliquid.order` and `hyperliquid.agent_action` stay fee-free. Broker
 /// requires a class to be uniformly one or the other: it refuses a

@@ -1001,9 +1001,14 @@ fn reconcile_reads(leaf: &str) -> &'static str {
         // Normally refused earlier by `withdraw_resume`; a record left by
         // v0.1.9 can still reach this message.
         "withdraw.json" => "withdrawals/<nonce>.json and the destination's balance on Arbitrum",
-        _ => {
+        // `usd_send` records under the leaf it shares with `send_asset.json`.
+        "send_asset.json" => {
+            "users/<account>/clearinghouse.json for this account's withdrawable USDC and users/<destination>/clearinghouse.json for the destination's"
+        }
+        "usd_class_transfer.json" => {
             "the balances in users/<account>/clearinghouse.json and spot_state.json for both sides of the transfer"
         }
+        _ => "last_response.json and users/<account>/clearinghouse.json and spot_state.json",
     }
 }
 
@@ -4597,10 +4602,15 @@ mod tests {
 
     #[test]
     fn uncertain_transfers_are_not_reconciled_by_order_reads() {
-        for leaf in ["send_asset.json", "usd_class_transfer.json"] {
+        // A usdSend lands in the destination's perp balance; a class transfer
+        // moves between this account's own spot and perp sides.
+        for (leaf, read) in [
+            ("send_asset.json", "users/<destination>/clearinghouse.json"),
+            ("usd_class_transfer.json", "spot_state.json"),
+        ] {
             let error =
                 resume_pending(&pending(10, false, Some(true)), leaf, true, 10).unwrap_err();
-            assert!(error.contains("spot_state.json"), "{error}");
+            assert!(error.contains(read), "{error}");
             assert!(!error.contains("fills.json"), "{error}");
         }
     }
@@ -5932,7 +5942,16 @@ mod tests {
         assert!(
             reconcile_reads("approve_builder_fee.json").contains("max_builder_fee/<builder>.json")
         );
-        assert!(reconcile_reads("usd_send.json").contains("clearinghouse.json"));
+        // usdSend records under the leaf it shares with `send_asset.json`;
+        // an uncertain one is reconciled at the destination, not across the
+        // sides of a class transfer.
+        let send = reconcile_reads("send_asset.json");
+        assert!(
+            send.contains("users/<destination>/clearinghouse.json"),
+            "{send}"
+        );
+        assert!(!send.contains("both sides"), "{send}");
+        assert!(reconcile_reads("usd_class_transfer.json").contains("both sides of the transfer"));
     }
 
     #[test]
