@@ -3,19 +3,19 @@ petal::route_file!(
         .caps(&["bloom:http", "bloom:store", "bloom:sign"]),
     read: |_ctx: &petal::Ctx| {
         petal::read_json_value(&crate::serde_json::json!({
-            "description": "update leverage as the wallet owner; the first write stages it for the owner's Bloom approval and fails with approval required; after the owner approves, write the exact same body again to submit it",
+            "description": "update perp leverage (1..=50) as the wallet owner; the first write stages it for the owner's Bloom approval and fails with approval required; after the owner approves, write the exact same body again to submit it",
             "request_schema": {
                 "action": {
-                    "type": "updateLeverage",
-                    "asset": "asset index (see order.json)",
-                    "isCross": "boolean",
-                    "leverage": "unsigned integer"
+                    "type": "required string: \"updateLeverage\"",
+                    "asset": "required perp asset_id from <network>/asset_contexts/<COIN>.json",
+                    "isCross": "required boolean: true for cross margin, false for isolated",
+                    "leverage": "required unsigned integer 1..=50 (bounded by asset maxLeverage)"
                 },
                 "nonce": "optional; omit it and Bloom allocates one. If set, it must be the current Unix time in milliseconds",
                 "vaultAddress": "optional 0x vault or subaccount address",
                 "expiresAfter": "optional Unix timestamp in milliseconds"
             },
-            "example": {"action": {"type": "updateLeverage", "asset": 0, "isCross": true, "leverage": 1}},
+            "example": {"action": {"type": "updateLeverage", "asset": 1, "isCross": true, "leverage": 3}},
             "success_evidence": {
                 "path_from_bloom_root": "petals/hyperliquid/<network>/users/<owner_address>/active_asset_data/BTC.json",
                 "predicate": "leverage.type and leverage.value match the request; replace BTC with the coin",
