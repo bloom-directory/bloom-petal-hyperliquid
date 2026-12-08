@@ -3747,7 +3747,7 @@ fn live_builder_fee_cap(n: Network, account: &str, builder: &str) -> Result<u64,
 
 fn cap_check_cause(e: &DispatchResponse) -> String {
     match e {
-        DispatchResponse::Error { message, .. } => message.clone(),
+        DispatchResponse::Error { code, message } => format!("{message} (code {code})"),
         _ => "unknown error".to_owned(),
     }
 }
@@ -3880,6 +3880,7 @@ fn ensure_builder_fee_is_approved(
     account: &str,
     action: &ExchangeAction,
 ) -> Result<(), DispatchResponse> {
+    // callers guard with carries_builder(); this branch is unreachable in practice
     let ExchangeAction::Order {
         builder: Some(builder),
         ..
