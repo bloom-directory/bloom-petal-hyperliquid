@@ -29,9 +29,8 @@ post-only (`Alo`); a builder-bearing trigger order is refused; a
 builder-bearing leg is accepted only on core perps (spot, HIP-3 perps and
 outcome markets are refused), because only there is the fee asset known from
 the signed order alone. Builder fees are owner-signed only: no session route
-accepts a builder, and `agent_sessions/[wallet]/[index]/new.json` refuses a
-`builder_address`/`max_builder_fee_tenths_bps` bound. DEVELOPMENT.md records
-the two pinned-revision reasons.
+accepts a builder, and `agent_sessions/[wallet]/[index]/new.json` takes no
+builder bound. DEVELOPMENT.md records the two pinned-revision reasons.
 
 `withdraw.json` submits Hyperliquid's `withdraw3` action: it debits the gross
 amount from the account's withdrawable USDC and

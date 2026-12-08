@@ -130,8 +130,8 @@ and are deliberately absent from the delegated agent session surface.
 
 **Builder fees are owner-signed only.** No delegated session key carries the
 fee-bearing class, there is no session builder-order route, and
-`agent_sessions/.../new.json` refuses a `builder_address`/
-`max_builder_fee_tenths_bps` bound rather than storing one it cannot honour.
+`agent_sessions/.../new.json` takes no builder bound, since nothing could
+honour one; an unknown field there is refused like any other.
 Two things at the pinned Bloom and Broker revisions have to change before a
 session route could exist, and either one alone is enough to deny a
 session-signed builder order:
@@ -172,13 +172,15 @@ name and account number — `usd_send.json` and `usd_class_transfer.json` read
 the mode first and refuse in unified account mode before staging a ceremony,
 and refuse too, saying nothing was sent, when the mode cannot be read (`/info`
 and `/exchange` share a host, so a ceremony would most likely be wasted); the
-same recovered address lets `builder_order.json` refuse an unapproved builder,
-and `set_abstraction.json` a wrong `user`, before the ceremony rather than
-after it. A wallet that has never signed through this Petal gets the venue's
-refusal after the ceremony instead. The signed `user` must be the signing
-wallet: the route takes it from the body or from the owner address recovered
-from an earlier signature, and refuses to submit when the recovered signer is
-anyone else.
+same recovered address lets `builder_order.json` refuse an unapproved builder
+before the ceremony rather than after it. A wallet that has never signed
+through this Petal gets the venue's refusal after the ceremony instead. The
+signed `user` must be the signing wallet: the route takes it from the body or
+from the owner address recovered from an earlier signature, and refuses to
+submit when the recovered signer is anyone else. An explicit `user` is not
+checked against the cached address before the ceremony: the cache is a store
+key, stale after a wallet is re-created under its name with another key, and
+a refusal there would lock the correct `user` out; a wrong one costs a tap.
 
 ## Default builder address
 

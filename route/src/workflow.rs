@@ -1475,15 +1475,12 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
             );
         }
     };
-    // Refuse a `user` that is not this wallet's owner before the ceremony
-    // whenever the owner address is already known from an earlier signature,
-    // so the owner is not asked for a passkey tap the check below would then
-    // waste. The authoritative check on the recovered signer still runs below.
-    if let Some(owner) = cached_owner.as_deref()
-        && owner != user_hex
-    {
-        return invalid(set_abstraction_user_mismatch(&user_hex, owner));
-    }
+    // An explicit `user` is not checked against the cached owner address
+    // before the ceremony. The cache is a store key, stale after a wallet is
+    // re-created under its name with another key, and a refusal here would
+    // then lock the correct `user` out until some other owner route signed;
+    // a wrong `user` costs one wasted tap instead, refused on the recovered
+    // signer below, which is the authoritative check.
     let user = match protocol::parse_address(&user_hex) {
         Ok(x) => x,
         Err(e) => return invalid(e),
@@ -1828,9 +1825,13 @@ pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dis
     // retry is a new action on a fresh nonce. Approving a cap is idempotent,
     // so the fresh nonce cannot duplicate anything. Without the owner address
     // nothing can be read, and the resend proceeds as before.
+    let sent = match nonce_was_sent(pending_nonce_key.as_deref()) {
+        Ok(sent) => sent,
+        Err(e) => return e,
+    };
     if !completed
+        && sent
         && let Some(key) = pending_nonce_key.clone()
-        && matches!(nonce_was_sent(Some(&key)), Ok(true))
         && let Some(account) = cached_owner_address(&w)
     {
         match live_builder_fee_cap(n, &account, &resolved_builder) {
@@ -2532,10 +2533,6 @@ struct NewSession {
     #[serde(default)]
     assets: Vec<String>,
     #[serde(default)]
-    builder_address: Option<String>,
-    #[serde(default)]
-    max_builder_fee_tenths_bps: Option<u32>,
-    #[serde(default)]
     nonce: Option<u64>,
 }
 
@@ -2562,18 +2559,6 @@ fn session_preflight(req: &NewSession) -> Result<String, String> {
         .is_some_and(|value| !(1..=50).contains(&value))
     {
         return Err("max_leverage must be 1..=50".into());
-    }
-    // Builder fees are owner-signed only; `session_key_classes` has the two
-    // Bloom reasons no session key can carry the fee-bearing class. A bound
-    // is refused rather than stored, since nothing could honour it.
-    if req.builder_address.is_some() || req.max_builder_fee_tenths_bps.is_some() {
-        return Err(
-            "session-signed builder fees are not available: no session key carries the \
-             fee-bearing class, so a builder bound cannot be honoured; submit \
-             builder-bearing orders through the owner-signed \
-             exchange/[wallet]/[index]/builder_order.json route"
-                .into(),
-        );
     }
     valid_session_id(&req.id)?;
     let agent_name = req
@@ -4752,8 +4737,6 @@ mod tests {
             max_notional_usd: None,
             max_leverage: None,
             assets: Vec::new(),
-            builder_address: None,
-            max_builder_fee_tenths_bps: None,
             nonce: None,
         };
         assert_eq!(
@@ -6256,39 +6239,19 @@ mod tests {
         assert_eq!(session_policy(&session, &plain_order), Ok(()));
     }
 
+    /// A session has no builder bound to hold: no session key carries the
+    /// fee-bearing class, so `new.json` knows no such field and an unknown
+    /// field is refused with the rest.
     #[test]
-    fn session_preflight_refuses_a_builder_bound() {
-        fn request(
-            builder_address: Option<&str>,
-            max_builder_fee_tenths_bps: Option<u32>,
-        ) -> NewSession {
-            NewSession {
-                id: "session".into(),
-                duration_ms: None,
-                agent_name: None,
-                max_notional_usd: None,
-                max_leverage: None,
-                assets: Vec::new(),
-                builder_address: builder_address.map(str::to_owned),
-                max_builder_fee_tenths_bps,
-                nonce: None,
-            }
-        }
-
-        // No bound: fine.
-        assert!(session_preflight(&request(None, None)).is_ok());
-
-        // Any bound, whole or half: refused, naming the owner-signed route,
-        // since no session key carries the fee-bearing class.
-        for (address, cap) in [
-            (Some("0x0000000000000000000000000000000000000001"), Some(10)),
-            (Some("0x0000000000000000000000000000000000000001"), None),
-            (None, Some(10)),
+    fn a_new_session_knows_no_builder_bound() {
+        for body in [
+            r#"{"id":"s","builder_address":"0x0000000000000000000000000000000000000001"}"#,
+            r#"{"id":"s","max_builder_fee_tenths_bps":10}"#,
         ] {
-            let refused = session_preflight(&request(address, cap)).unwrap_err();
+            let error = serde_json::from_slice::<NewSession>(body.as_bytes()).unwrap_err();
             assert!(
-                refused.contains("not available") && refused.contains("builder_order.json"),
-                "{address:?} {cap:?}: {refused}"
+                error.to_string().contains("unknown field"),
+                "{body}: {error}"
             );
         }
     }
@@ -6479,25 +6442,19 @@ mod tests {
         assert!(message.contains("user is required"), "{message}");
         let message = refused(r#"{"user":"0x01","abstraction":"disabled"}"#);
         assert!(message.contains("42-character"), "{message}");
-        // Once the owner is known, another account's address is refused
-        // before the ceremony, and the mixed-case spelling of the owner's own
-        // address is accepted.
+        // Once the owner is known, the owner's address, named in any case or
+        // implied, passes every check above and reaches the nonce reservation,
+        // the first store write; every write is made to fail so the call stops
+        // there, short of signing. So does another account's address: the
+        // cached owner is not authority, and may be stale after the wallet
+        // was re-created under its name, so a wrong `user` is refused on the
+        // recovered signer after the ceremony rather than locked out before it.
         let owner = "0x00000000000000000000000000000000000000ab";
         remember_owner_address("main", owner);
-        let message = refused(
-            r#"{"user":"0x0000000000000000000000000000000000000001","abstraction":"disabled"}"#,
-        );
-        assert!(
-            message.contains("not this wallet's owner address"),
-            "{message}"
-        );
-        assert!(message.contains(owner), "{message}");
-        // The owner's address, named or implied, passes every check above and
-        // reaches the nonce reservation, the first store write; every write is
-        // made to fail so the call stops there, short of signing.
         for body in [
             r#"{"abstraction":"disabled"}"#,
             r#"{"user":"0x00000000000000000000000000000000000000AB","abstraction":"unifiedAccount"}"#,
+            r#"{"user":"0x0000000000000000000000000000000000000001","abstraction":"disabled"}"#,
         ] {
             crate::host::test_fail_writes_matching(Some(""));
             let response = write(body);
