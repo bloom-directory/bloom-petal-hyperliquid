@@ -89,11 +89,17 @@ impl ClaimEffects {
     }
 }
 
-/// Computes the claim effect for an owner- or session-signed order action,
-/// naming the builder's fee exactly when the order carries one so it is never
-/// signed under `ClaimEffects::none()`. The declared amount is an upper bound
-/// (rounded up) on `notional * fee_tenths_bps`, from prices the request itself
-/// fixes, so nothing fetched before signing can go stale:
+/// The builder an order pays and the USDC bound this Petal declares for its
+/// fee; `None` for an order that carries no builder. Every market and shape
+/// refusal of a builder-bearing leg comes from here, and the owner path
+/// computes it once for both the claim and the ceremony advisory, so the
+/// bound the owner sees is the one the declared fee was computed from. A
+/// session order never reaches this: `session_policy` refuses any builder,
+/// so the session path declares no effects.
+///
+/// The bound is an upper bound (rounded up) on `notional * fee_tenths_bps`,
+/// from prices the request itself fixes, so nothing fetched before signing
+/// can go stale:
 ///
 /// - A buy fills at or below its limit, so its limit bounds it.
 /// - A sell crossing the book fills at the resting bid, which no order price
@@ -110,15 +116,6 @@ impl ClaimEffects {
 ///
 /// Every other leg counts, reduce-only included. The venue computes and
 /// deducts the exact fee.
-fn order_claim_effects(action: &ExchangeAction) -> Result<ClaimEffects, String> {
-    builder_order_bound(action).map(claim_effects_for_bound)
-}
-
-/// The builder an order pays and the USDC bound this Petal declares for its
-/// fee; `None` for an order that carries no builder. Every market and shape
-/// refusal of a builder-bearing leg comes from here, and the owner path
-/// computes it once for both the claim and the ceremony advisory, so the
-/// bound the owner sees is the one the declared fee was computed from.
 fn builder_order_bound(
     action: &ExchangeAction,
 ) -> Result<Option<(&protocol::BuilderFee, u64)>, String> {
@@ -135,6 +132,9 @@ fn builder_order_bound(
     Ok(Some((builder, fee_micros)))
 }
 
+/// The claim effect for an order's bound: the builder's fee, exactly when the
+/// order carries one, so a builder-bearing order is never signed under
+/// `ClaimEffects::none()`.
 fn claim_effects_for_bound(bound: Option<(&protocol::BuilderFee, u64)>) -> ClaimEffects {
     match bound {
         Some((_, fee_micros)) => ClaimEffects::builder_order_fee(fee_micros),
@@ -715,6 +715,26 @@ fn cached_owner_address(w: &str) -> Option<String> {
     load_json::<String>(owner_address_key(w)).ok().flatten()
 }
 
+/// Recovers the signer of an owner signature and remembers the address for
+/// the wallet. Every owner route calls this, so any owner signature teaches
+/// the Petal the account's address, which the transfer routes check the
+/// account's mode against, and the builder routes its approvals, before
+/// staging a ceremony. A signature the signer cannot be recovered from is not
+/// one Hyperliquid would accept either, so it is refused before anything is
+/// sent.
+fn learn_owner_address(
+    w: &str,
+    payload: &protocol::SigningPayload,
+    sig: &protocol::SignatureJson,
+) -> Result<String, DispatchResponse> {
+    let owner_address = match protocol::recover_signer_from_json(&payload.hash, sig) {
+        Ok(address) => address,
+        Err(e) => return Err(backend(e)),
+    };
+    remember_owner_address(w, &owner_address);
+    Ok(owner_address)
+}
+
 fn remember_owner_address(w: &str, address: &str) {
     // Best effort: a failed write only costs a wasted ceremony on a later
     // call, never correctness, because the post-signature check still runs.
@@ -819,11 +839,10 @@ pub fn owner_action_write(
         Ok(sig) => sig,
         Err(response) => return response,
     };
-    let owner_address = match protocol::recover_signer_from_json(&payload.hash, &sig) {
+    let owner_address = match learn_owner_address(&w, &payload, &sig) {
         Ok(address) => address,
-        Err(e) => return backend(e),
+        Err(e) => return e,
     };
-    remember_owner_address(&w, &owner_address);
     if check_builder_cap
         && let Err(e) = ensure_builder_fee_is_approved(n, &owner_address, &req.action)
     {
@@ -1277,6 +1296,9 @@ pub fn usd_send(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
         Ok(sig) => sig,
         Err(response) => return response,
     };
+    if let Err(e) = learn_owner_address(&w, &payload, &sig) {
+        return e;
+    }
     if let Some(key) = pending_nonce_key.as_ref()
         && let Err(e) = save_pending(key, nonce, false)
     {
@@ -1351,6 +1373,9 @@ pub fn usd_class_transfer(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Disp
         Ok(sig) => sig,
         Err(response) => return response,
     };
+    if let Err(e) = learn_owner_address(&w, &payload, &sig) {
+        return e;
+    }
     if let Some(key) = pending_nonce_key.as_ref()
         && let Err(e) = save_pending(key, nonce, false)
     {
@@ -1528,11 +1553,10 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
         Ok(sig) => sig,
         Err(response) => return response,
     };
-    let owner_address = match protocol::recover_signer_from_json(&payload.hash, &sig) {
+    let owner_address = match learn_owner_address(&w, &payload, &sig) {
         Ok(address) => address,
-        Err(e) => return backend(e),
+        Err(e) => return e,
     };
-    remember_owner_address(&w, &owner_address);
     if owner_address != user_hex {
         // Nothing has been sent, and the nonce record still says so; the
         // corrected body is a new identity and takes a fresh nonce.
@@ -1878,14 +1902,9 @@ pub fn approve_builder_fee(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dis
         Ok(sig) => sig,
         Err(response) => return response,
     };
-    // A signature the signer cannot be recovered from is not one Hyperliquid
-    // would accept either; refuse before submitting, as the other owner
-    // routes do, instead of learning that from the venue.
-    let owner_address = match protocol::recover_signer_from_json(&payload.hash, &sig) {
-        Ok(address) => address,
-        Err(e) => return backend(e),
-    };
-    remember_owner_address(&w, &owner_address);
+    if let Err(e) = learn_owner_address(&w, &payload, &sig) {
+        return e;
+    }
     if let Some(key) = pending_nonce_key.as_ref()
         && let Err(e) = save_pending(key, nonce, false)
     {
@@ -2256,6 +2275,9 @@ pub fn withdraw(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
         Ok(sig) => sig,
         Err(response) => return response,
     };
+    if let Err(e) = learn_owner_address(&w, &payload, &sig) {
+        return e;
+    }
     if let Some(key) = pending_nonce_key.as_ref()
         && let Err(e) = save_pending(key, nonce, false)
     {
@@ -3037,25 +3059,20 @@ fn session_submit(
     if let Err(e) = action.validate() {
         return invalid(e);
     }
+    // `session_policy` refuses every builder-bearing order, so a session order
+    // carries no fee: nothing here computes a claim or checks an approval, and
+    // the signature below declares no effects.
     if let Err(e) = session_policy(s, &action) {
         return denied(e);
     }
-    // The claim (and every market and bound refusal) comes before the
-    // builder-approval check and before any nonce or receipt is reserved, so
-    // an order refused here reserves nothing and never prompts an approval.
-    let effects = match order_claim_effects(&action) {
-        Ok(effects) => effects,
-        Err(e) => return invalid(e),
-    };
     let operation_digest = match session_operation_digest(&action, vault_str.as_deref(), expires) {
         Ok(digest) => digest,
         Err(e) => return e,
     };
     // A settled operation is answered before any live check, as the owner path
-    // does: `owner_action_write` returns on `completed` before it checks the
-    // builder approval. Checking first here meant a retry of an order already
-    // on the book could fail on an `/info` outage, or on a cap lowered after
-    // it filled, and an agent reading that error may place the order again.
+    // does: a retry of an order already on the book must not fail on an `/info`
+    // outage, which an agent reading the error may answer by placing the order
+    // again.
     let stored_nonce = match explicit_nonce {
         Some(_) => None,
         None => match session_pending_nonce(n, w, id, &operation_digest) {
@@ -3068,9 +3085,6 @@ fn session_submit(
             return e;
         }
         return ok_write();
-    }
-    if let Err(e) = ensure_builder_fee_is_approved(n, &s.owner_address, &action) {
-        return e;
     }
     if let Err(e) = verify_live_session_leverage(n, s, &action) {
         return e;
@@ -3130,7 +3144,7 @@ fn session_submit(
             None,
             key_ref_jcs,
             None,
-            effects.clone(),
+            ClaimEffects::none(),
         )
     };
     let mut signed = sign(match signing {
@@ -4086,7 +4100,10 @@ pub fn create_session(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatch
             // this same address to decide which account the agent is approved
             // for, so it is the account the session's orders will execute on.
             match protocol::recover_signer(&payload.hash, &raw) {
-                Ok(address) => session.owner_address = address,
+                Ok(address) => {
+                    remember_owner_address(&w, &address);
+                    session.owner_address = address;
+                }
                 Err(e) => return backend(e),
             }
             match protocol::SignatureJson::from_raw(&raw) {
@@ -4510,6 +4527,11 @@ mod tests {
     }
 
     use super::*;
+
+    /// What the owner path signs under for an order: its bound's claim effect.
+    fn order_claim_effects(action: &ExchangeAction) -> Result<ClaimEffects, String> {
+        builder_order_bound(action).map(claim_effects_for_bound)
+    }
 
     const OWNER_ORDER_HELP: &str =
         include_str!("../files/[network]/exchange/[wallet]/[index]/order.json.rs");
@@ -5994,6 +6016,42 @@ mod tests {
     /// retry must resend it rather than be told nothing was sent. The test
     /// build has no HTTP host, so the check reaching `/info` here would fail
     /// the call; a sent marker must make it return without asking.
+    /// Every owner route learns the account's address from the signature it
+    /// gets, the transfer and withdrawal routes included, so the help's "once
+    /// an owner signature has taught this Petal the account's address" holds
+    /// whichever route signed first.
+    #[test]
+    fn an_owner_signature_teaches_the_account_address() {
+        use alloy_primitives::Signature;
+        use k256::ecdsa::SigningKey;
+        crate::host::test_reset();
+        let (_, payload) = protocol::approve_agent_payload(
+            Network::Mainnet,
+            Address::from([0x22; 20]),
+            "bloom-agent",
+            7,
+        )
+        .unwrap();
+        let key = SigningKey::from_bytes(&[0x11; 32].into()).unwrap();
+        let (signature, recovery_id) = key
+            .sign_prehash_recoverable(payload.hash.as_slice())
+            .unwrap();
+        let raw =
+            Signature::from_signature_and_parity(signature, recovery_id.to_byte() != 0).as_bytes();
+        let sig = protocol::SignatureJson::from_raw(&raw).unwrap();
+        assert!(cached_owner_address("main").is_none());
+
+        let learned = learn_owner_address("main", &payload, &sig).unwrap();
+        assert_eq!(
+            learned,
+            protocol::recover_signer(&payload.hash, &raw).unwrap()
+        );
+        assert_eq!(
+            cached_owner_address("main").as_deref(),
+            Some(learned.as_str())
+        );
+    }
+
     #[test]
     fn a_sent_transfer_skips_the_mode_check() {
         let (n, w, leaf) = (Network::Testnet, "main", "send_asset.json");
