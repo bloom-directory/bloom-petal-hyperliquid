@@ -128,6 +128,10 @@ charge, and a standing grant above it could never be used from here.
 `usd_class_transfer.json` and `withdraw.json` must be signed by the main wallet
 and are deliberately absent from the delegated agent session surface.
 
+Builder orders need Bloom `v0.5.2` or later: the pinned commit `7e92dbe1`,
+which catalogues `hyperliquid.builder_order` with its fee asset, first ships
+in that release. An older Bloom denies every builder order at the claim.
+
 **Builder fees are owner-signed only.** No delegated session key carries the
 fee-bearing class, there is no session builder-order route, and
 `agent_sessions/.../new.json` takes no builder bound, since nothing could
@@ -163,8 +167,12 @@ disabled when unified account is active"; `{"abstraction": "disabled"}`
 restores standard mode, which those routes and a builder's own account need.
 In unified mode `usd_class_transfer.json` has nothing to move, since the two
 balances are one, and the refusal says so; leaving the mode splits them, which
-can reduce the margin behind open perp positions, and the advisory the owner
-signs says that.
+can reduce the margin behind open perp positions. The `set_abstraction.json`
+route help says so and tells the agent to warn the owner before writing the
+change, because the warning does not reach the signer through the ceremony:
+at the pinned Bloom the daemon forwards this Petal's advisory and the client
+binds its digest into the ceremony, but nothing renders it. The advisory
+builders in `workflow.rs` are kept for a Bloom that does.
 
 Once this Petal knows the account's address — it is recovered from the first
 owner signature made through it, since Bloom hands the route only the wallet
@@ -199,7 +207,8 @@ pinned workflow exports it as the empty string and `scripts/build.sh` builds
 without a default builder, so a release tagged before the secret is set ships
 with none. To ship a default, set the `HYPERLIQUID_BUILDER_ADDRESS` repository
 secret to the builder's address, `0x` followed by 40 lowercase hex digits,
-before creating the tag; `scripts/build.sh` refuses any other form.
+before creating the tag; `scripts/build.sh` refuses any other form. Operators
+need Bloom `v0.5.2` or later for builder orders (see *Builder fees*).
 
 There is deliberately no operator override. One existed and was removed: it
 only changed which builder a `builder`-omitting `approve_builder_fee.json`

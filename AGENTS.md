@@ -14,7 +14,9 @@ venue refuses `usd_send.json` and `usd_class_transfer.json`), and
 `users/<account>/abstraction.json` reads it. Those two transfer routes check
 the mode before staging a ceremony once an owner signature has taught this
 Petal the account's address; before that, the venue's refusal comes after the
-ceremony, so read `abstraction.json` and switch the mode first. A builder fee
+ceremony, so read `abstraction.json` and switch the mode first, after warning
+the owner that leaving unified mode can reduce the margin behind open perp
+positions (the ceremony does not show that). A builder fee
 cannot be combined with `vaultAddress`. `usd_send.json`,
 `usd_class_transfer.json`, `approve_builder_fee.json`, `set_abstraction.json`
 and `withdraw.json` are owner-only, signed by the main wallet, and deliberately

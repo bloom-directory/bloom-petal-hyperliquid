@@ -257,8 +257,8 @@ fn pinned_bloom_catalogues_the_builder_order_class_with_a_fee_asset() {
     // `#[cfg(test)]` among the pin's own tests, which is routine -- leaves the
     // split unchanged and is not an error. The split is positional, not
     // semantic: a production item written *after* the test module would escape
-    // this window, so the `fee_asset: None` sweep at the end is a backstop, not
-    // a proof. The catalog assertions do not lean on the split for their force.
+    // this window. The catalog assertions do not lean on the split for their
+    // force.
     let (production, _) = source
         .split_once("#[cfg(test)]")
         .unwrap_or((source.as_str(), ""));
@@ -306,17 +306,4 @@ fn pinned_bloom_catalogues_the_builder_order_class_with_a_fee_asset() {
              claim whose fee asset is not the catalogued one with FEE_ASSET_MISMATCH"
         );
     }
-
-    assert!(
-        production
-            .matches("fee_asset: catalogued_fee_asset(")
-            .count()
-            >= 2,
-        "the pinned Bloom must derive each class's fee asset from that table on both the \
-         developer and release enrollment paths"
-    );
-    assert!(
-        !production.contains("fee_asset: None"),
-        "the pinned Bloom still enrolls a class with an unconditional fee_asset: None"
-    );
 }

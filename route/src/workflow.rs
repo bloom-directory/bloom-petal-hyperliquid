@@ -1094,6 +1094,16 @@ enum NonceIndexEntry {
 /// before the route was recorded hold a digest alone; for those the record
 /// is looked up under this route and must name this nonce, since the same
 /// bytes written to two routes leave two records with one digest.
+/// The route a stored record's leaf belongs to, for error text. `usd_send`
+/// records under the leaf it shares with its deprecated alias
+/// `send_asset.json`, whose route calls `usd_send`; the storage key keeps the
+/// leaf, the message names the route a caller would write to.
+fn route_for_leaf(leaf: &str) -> &str {
+    match leaf {
+        "send_asset.json" => "usd_send.json",
+        other => other,
+    }
+}
 fn reserve_explicit_nonce(
     n: Network,
     w: &str,
@@ -1139,19 +1149,20 @@ fn reserve_explicit_nonce(
     // Said without "other bytes": `approve_builder_fee.json` keys its record
     // on the body and a generation, so its exact body, written again after
     // the approval completed, arrives here too.
+    let route = route_for_leaf(leaf);
     if prior.completed {
         return Err(invalid(format!(
-            "nonce {nonce} already executed on Hyperliquid for an earlier {leaf} write, and this body is not the one recorded for it. If this is that write again, it is done and nothing was sent. If it is a different action, choose another nonce or omit nonce"
+            "nonce {nonce} already executed on Hyperliquid for an earlier {route} write, and this body is not the one recorded for it. If this is that write again, it is done and nothing was sent. If it is a different action, choose another nonce or omit nonce"
         )));
     }
     if nonce_was_sent(Some(&prior_key))? {
         return Err(invalid(format!(
-            "nonce {nonce} was already sent to Hyperliquid for an earlier {leaf} body with other bytes, and its outcome is not confirmed here. If this is that write again, reformatted, it may already have executed, and a fresh nonce is a new action that can duplicate it: first reconcile through last_response.json and {}, and choose another nonce only if it did not execute. A retry must repeat the exact body that sent it",
+            "nonce {nonce} was already sent to Hyperliquid for an earlier {route} body with other bytes, and its outcome is not confirmed here. If this is that write again, reformatted, it may already have executed, and a fresh nonce is a new action that can duplicate it: first reconcile through last_response.json and {}, and choose another nonce only if it did not execute. A retry must repeat the exact body that sent it",
             reconcile_reads(leaf)
         )));
     }
     Err(invalid(format!(
-        "nonce {nonce} is reserved by this Petal for an earlier {leaf} body with other bytes that was never sent; a retry must repeat the exact body, so repeat it, or choose another nonce or omit nonce"
+        "nonce {nonce} is reserved by this Petal for an earlier {route} body with other bytes that was never sent; a retry must repeat the exact body, so repeat it, or choose another nonce or omit nonce"
     )))
 }
 fn reserve_nonce(prefix: &str, entry: &(impl Serialize + ?Sized)) -> Result<u64, DispatchResponse> {
@@ -1424,7 +1435,12 @@ fn set_abstraction_user_mismatch(user: &str, owner: &str) -> String {
         "user {user} is not this wallet's owner address {owner}; nothing was sent. Hyperliquid changes the mode of the signing account only, so name that address as user or omit it"
     )
 }
-/// What the owner sees when signing an account mode change.
+/// Advisory forwarded with the mode-change signing request. At the pinned
+/// Bloom the daemon forwards it and the client binds its digest into the
+/// ceremony, but nothing renders it, so this text does not reach the signer.
+/// The margin warning it carries is therefore also in the route help, which
+/// tells the agent to warn the owner before writing. Kept for a Bloom that
+/// renders advisories.
 fn set_abstraction_advisory(n: Network, user: &str, abstraction: &str) -> Vec<u8> {
     let mode = match abstraction {
         "disabled" => {
@@ -2039,10 +2055,10 @@ struct WithdrawOperation {
     updated_ms: u64,
 }
 
-/// What the owner sees when approving a builder-fee cap. The recipient and
-/// the ceiling are otherwise only inside the EIP-712 hash, so without this
-/// the ceremony could not show which builder is being approved, or for how
-/// much, or where that address came from.
+/// Advisory forwarded with the approval signing request: which builder, the
+/// ceiling, and where the address came from. Not rendered at the pinned Bloom
+/// (see `set_abstraction_advisory`); what shows the owner the recipient and
+/// cap is the typed-data envelope Broker renders from the signed payload.
 fn builder_fee_approval_advisory(
     n: Network,
     builder: &str,
@@ -2068,7 +2084,10 @@ fn builder_fee_approval_advisory(
     lines.join("\n").into_bytes()
 }
 
-/// What the owner sees when signing an order that carries a builder fee.
+/// Advisory forwarded with a builder order's signing request. Not rendered
+/// at the pinned Bloom (see `set_abstraction_advisory`); the recipient and
+/// rate reach the owner through the signed payload's envelope, as the doc on
+/// `ClaimEffects::builder_order_fee` says.
 fn builder_order_advisory(builder: &str, fee_tenths_bps: u32, fee_micros: u64) -> Vec<u8> {
     let legs = "across all legs, reduce-only included";
     [
@@ -4218,11 +4237,11 @@ pub fn wallet_session_children(ctx: &Ctx) -> Result<Vec<petal::RouteChild>, Disp
 #[cfg(test)]
 mod tests {
     /// `session_submit` answers a settled operation before it checks the
-    /// builder approval or the live leverage, so a retry of an order that is
-    /// already on the book is not refused because `/info` is unreachable or
-    /// because the approved cap was lowered after the order filled. That
-    /// depends on reading the stored nonce without reserving one, which is
-    /// why the lookup is separate from the reservation.
+    /// live leverage, so a retry of an order that is already on the book is
+    /// not refused because `/info` is unreachable. (A session refuses any
+    /// builder, so there is no approval to check.) That depends on reading
+    /// the stored nonce without reserving one, which is why the lookup is
+    /// separate from the reservation.
     #[test]
     fn a_settled_session_operation_is_reported_without_reserving_a_nonce() {
         use super::{Network, PendingNonce, save_json, session_key, session_pending_nonce};
