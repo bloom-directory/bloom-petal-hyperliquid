@@ -181,8 +181,29 @@ the mode first and refuse in unified account mode before staging a ceremony,
 and refuse too, saying nothing was sent, when the mode cannot be read (`/info`
 and `/exchange` share a host, so a ceremony would most likely be wasted); the
 same recovered address lets `builder_order.json` refuse an unapproved builder
-before the ceremony rather than after it. A wallet that has never signed
-through this Petal gets the venue's refusal after the ceremony instead. The
+before the ceremony rather than after it, and `withdraw.json` refuse an amount
+above the account's `withdrawable` before its operation record is written,
+removing one an earlier attempt left behind. A
+wallet that has never signed through this Petal gets the venue's refusal after
+the ceremony instead. Checks that need no address run for every wallet before
+the ceremony: `order.json` and `builder_order.json` read `meta` (and `spotMeta`
+for spot legs) and refuse an asset id outside the universe, a size with more
+than `szDecimals` decimals, or a price with more than `6 - szDecimals` decimals
+(`8 - szDecimals` for spot) or more than five significant figures;
+`update_leverage.json` refuses leverage above the asset's `maxLeverage`; and an
+`expiresAfter` at or before now is refused on every owner write route and on
+a session write's first implicit-nonce reservation. A spot pair is looked up
+by its `index` field in `spotMeta`, which is what `10000 + index` means on the
+venue; that is not the pair's position in the array, which has gaps. HIP-3
+perps and outcome markets have their deployer's own metadata and are left to
+the venue. When the metadata cannot be read the write refuses, saying nothing
+was sent. These checks run once per body, before its first send: a retry of a
+nonce that reached the venue goes straight back out, and the writes that
+collect a live ceremony's signature are not re-checked, since a refusal there
+could not release the nonce the ceremony holds; the builder-cap and
+account-mode prechecks follow the same rule. After the ceremony the builder
+cap is checked again against the recovered signer on every first send, while
+a mode switched meanwhile is the venue's refusal to give. The
 signed `user` must be the signing wallet: the route takes it from the body or
 from the owner address recovered from an earlier signature, and refuses to
 submit when the recovered signer is anyone else. An explicit `user` is not
