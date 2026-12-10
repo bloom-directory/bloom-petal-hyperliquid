@@ -181,8 +181,19 @@ the mode first and refuse in unified account mode before staging a ceremony,
 and refuse too, saying nothing was sent, when the mode cannot be read (`/info`
 and `/exchange` share a host, so a ceremony would most likely be wasted); the
 same recovered address lets `builder_order.json` refuse an unapproved builder
-before the ceremony rather than after it. A wallet that has never signed
-through this Petal gets the venue's refusal after the ceremony instead. The
+before the ceremony rather than after it, and `withdraw.json` refuse an amount
+above the account's `withdrawable` before its operation record is written. A
+wallet that has never signed through this Petal gets the venue's refusal after
+the ceremony instead. Checks that need no address run for every wallet before
+the ceremony: `order.json` and `builder_order.json` read `meta` (and `spotMeta`
+for spot legs) and refuse an asset id outside the universe, a size with more
+than `szDecimals` decimals, or a price with more than `6 - szDecimals` decimals
+(`8 - szDecimals` for spot) or more than five significant figures;
+`update_leverage.json` refuses leverage above the asset's `maxLeverage`; and an
+`expiresAfter` at or before now is refused everywhere. When the metadata
+cannot be read the write refuses, saying nothing was sent. These checks run
+only before a first send: a retry of a nonce that reached the venue goes
+straight back out. The
 signed `user` must be the signing wallet: the route takes it from the body or
 from the owner address recovered from an earlier signature, and refuses to
 submit when the recovered signer is anyone else. An explicit `user` is not

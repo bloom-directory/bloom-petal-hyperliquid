@@ -774,6 +774,9 @@ pub fn owner_action_write(
     if let Err(error) = validate_owner_target(&req) {
         return invalid(error);
     }
+    if let Err(error) = protocol::validate_expires_after(req.expires_after, crate::host::now_ms()) {
+        return invalid(error);
+    }
     // The claim (and with it every market and bound refusal) comes before the
     // nonce and the ceremony, so an order this Petal will refuse anyway
     // neither reserves a nonce nor sends the owner to approve its builder.
@@ -812,6 +815,12 @@ pub fn owner_action_write(
         Ok(sent) => sent,
         Err(e) => return e,
     };
+    // What the venue's asset metadata would refuse is refused here first,
+    // so the owner is not asked to approve an order or leverage change the
+    // venue then rejects; a retry of a sent nonce goes straight back out.
+    if !sent && let Err(e) = venue_preflight(n, &req.action) {
+        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
+    }
     let check_builder_cap = req.action.carries_builder() && !sent;
     // Refuse an unapproved builder before the ceremony whenever the owner
     // address is already known from an earlier signature, so the owner is
@@ -1281,6 +1290,9 @@ pub fn usd_send(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
         Ok(x) => x,
         Err(e) => return invalid(e),
     };
+    if dest == Address::ZERO {
+        return invalid("destination must be a non-zero account address");
+    }
     let (nonce, pending_nonce_key, completed) =
         match owner_nonce(n, &w, "send_asset.json", body, req.nonce) {
             Ok(x) => x,
@@ -2013,6 +2025,57 @@ fn validate_withdraw_request(req: &Withdraw) -> Result<(u64, Address), DispatchR
     Ok((amount_micros, destination))
 }
 
+/// The refusal for a withdrawal the account cannot cover, from the
+/// `withdrawable` field of its clearinghouse state. A value this Petal cannot
+/// parse is left to the venue rather than refused.
+fn withdrawable_refusal(amount_micros: u64, withdrawable: &str) -> Option<String> {
+    let available = protocol::usdc_amount_micros(withdrawable).ok()?;
+    (amount_micros > available).then(|| {
+        format!(
+            "amount {} USDC exceeds the account's withdrawable balance of {withdrawable} USDC (users/<account>/clearinghouse.json withdrawable); nothing was sent",
+            micros_decimal(amount_micros)
+        )
+    })
+}
+
+fn unverified_withdrawable(e: DispatchResponse) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "could not read the account's withdrawable balance from Hyperliquid, so nothing was sent; this is safe to retry: {cause}"
+    ))
+}
+
+/// Refuses, before the ceremony and before the durable operation record is
+/// written, a withdrawal above the account's withdrawable balance. Like the
+/// mode check, it needs the account address an owner signature has taught
+/// this Petal, and runs only before a first send.
+fn preflight_withdrawable(
+    n: Network,
+    w: &str,
+    pending_nonce_key: Option<&str>,
+    amount_micros: u64,
+) -> Result<(), DispatchResponse> {
+    if nonce_was_sent(pending_nonce_key)? {
+        return Ok(());
+    }
+    let Some(owner) = cached_owner_address(w) else {
+        return Ok(());
+    };
+    let state = http_json(
+        n,
+        "/info",
+        json!({"type": "clearinghouseState", "user": owner}),
+    )
+    .map_err(unverified_withdrawable)?;
+    let Some(withdrawable) = state.get("withdrawable").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    match withdrawable_refusal(amount_micros, withdrawable) {
+        Some(reason) => Err(invalid(reason)),
+        None => Ok(()),
+    }
+}
+
 fn withdraw_record_prefix(n: Network, w: &str) -> String {
     state_key(&[
         "exchange",
@@ -2264,6 +2327,9 @@ pub fn withdraw(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
     };
     if completed {
         return ok_write();
+    }
+    if let Err(e) = preflight_withdrawable(n, &w, pending_nonce_key.as_deref(), amount_micros) {
+        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
     }
     match save_json_new(op_key.clone(), &intent, false) {
         Ok(()) => {}
@@ -3255,6 +3321,9 @@ pub fn session_action_write(
     if let Err(error) = validate_session_target(&req) {
         return denied(error);
     }
+    if let Err(error) = protocol::validate_expires_after(req.expires_after, crate::host::now_ms()) {
+        return invalid(error);
+    }
     let mut s = match active_session(n, w, id) {
         Ok(session) => session,
         Err(response) => return response,
@@ -3350,35 +3419,175 @@ fn value_string(v: &Value) -> Option<String> {
         .map(str::to_owned)
         .or_else(|| v.as_f64().map(|x| format!("{x}")))
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PerpAsset {
     id: u32,
     sz_decimals: u32,
+    /// The asset's own leverage ceiling; `validate` only bounds the
+    /// venue-wide `1..=50`.
+    max_leverage: u32,
+}
+/// The perp universe of a `meta` response in index order: an order leg's `a`
+/// and `updateLeverage`'s `asset` index this list.
+fn parse_perp_universe(v: &Value) -> Vec<(String, PerpAsset)> {
+    let Some(universe) = v.get("universe").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    universe
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let name = item.get("name").and_then(Value::as_str)?;
+            let field = |key: &str, default: u32| {
+                item.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or(default)
+            };
+            Some((
+                name.to_owned(),
+                PerpAsset {
+                    id: i as u32,
+                    sz_decimals: field("szDecimals", 0),
+                    max_leverage: field("maxLeverage", 50),
+                },
+            ))
+        })
+        .collect()
+}
+fn perp_universe(n: Network) -> Result<Vec<(String, PerpAsset)>, DispatchResponse> {
+    Ok(parse_perp_universe(&http_json(
+        n,
+        "/info",
+        json!({"type":"meta"}),
+    )?))
+}
+/// The spot universe of a `spotMeta` response in index order: a spot leg's
+/// `a` is 10000 plus the pair's index here. Each entry is the pair's name and
+/// its base token's `szDecimals`.
+fn parse_spot_universe(v: &Value) -> Vec<(String, u32)> {
+    let tokens = v
+        .get("tokens")
+        .and_then(Value::as_array)
+        .map(|tokens| {
+            tokens
+                .iter()
+                .filter_map(|token| {
+                    let index = token.get("index").and_then(Value::as_u64)?;
+                    let sz_decimals = token
+                        .get("szDecimals")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok())
+                        .unwrap_or(0);
+                    Some((index, sz_decimals))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let Some(universe) = v.get("universe").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    universe
+        .iter()
+        .filter_map(|pair| {
+            let name = pair.get("name").and_then(Value::as_str)?;
+            let base = pair
+                .get("tokens")
+                .and_then(Value::as_array)
+                .and_then(|pair_tokens| pair_tokens.first())
+                .and_then(Value::as_u64)?;
+            Some((name.to_owned(), tokens.get(&base).copied().unwrap_or(0)))
+        })
+        .collect()
+}
+fn spot_universe(n: Network) -> Result<Vec<(String, u32)>, DispatchResponse> {
+    Ok(parse_spot_universe(&http_json(
+        n,
+        "/info",
+        json!({"type":"spotMeta"}),
+    )?))
 }
 fn asset_metadata(
     n: Network,
 ) -> Result<std::collections::BTreeMap<String, PerpAsset>, DispatchResponse> {
-    let v = http_json(n, "/info", json!({"type":"meta"}))?;
-    let mut out = std::collections::BTreeMap::new();
-    if let Some(universe) = v.get("universe").and_then(Value::as_array) {
-        for (i, item) in universe.iter().enumerate() {
-            if let Some(name) = item.get("name").and_then(Value::as_str) {
-                let sz_decimals = item
-                    .get("szDecimals")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .unwrap_or(0);
-                out.insert(
-                    name.to_owned(),
-                    PerpAsset {
-                        id: i as u32,
-                        sz_decimals,
-                    },
-                );
+    Ok(perp_universe(n)?.into_iter().collect())
+}
+
+/// Says that the action was not sent, which the transport error cannot say
+/// for itself.
+fn unverified_asset_metadata(e: DispatchResponse) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "could not read Hyperliquid's asset metadata to check this action against it, so nothing was sent; this is safe to retry: {cause}"
+    ))
+}
+
+/// The first spot asset id: a spot pair's `a` is 10000 plus its index in
+/// `spotMeta`.
+const SPOT_ASSET_BASE: u32 = 10_000;
+
+/// Refuses, before any ceremony, an action the venue would reject against
+/// its asset metadata: an unknown asset id, a size or price with more
+/// decimals than the asset allows, or leverage above the asset's ceiling.
+/// Runs only before a first send; a resend repeats what already reached the
+/// venue, whose answer is then the only one that counts.
+fn venue_preflight(n: Network, action: &ExchangeAction) -> Result<(), DispatchResponse> {
+    match action {
+        ExchangeAction::Order { orders, .. } => {
+            let perps = if orders.iter().any(|leg| leg.asset < SPOT_ASSET_BASE) {
+                perp_universe(n).map_err(unverified_asset_metadata)?
+            } else {
+                Vec::new()
+            };
+            let spots = if orders.iter().any(|leg| leg.asset >= SPOT_ASSET_BASE) {
+                spot_universe(n).map_err(unverified_asset_metadata)?
+            } else {
+                Vec::new()
+            };
+            for leg in orders {
+                let precision = if leg.asset < SPOT_ASSET_BASE {
+                    let Some((name, asset)) = perps.get(leg.asset as usize) else {
+                        return Err(invalid(format!(
+                            "asset {} is not in {}/perp_meta.json's universe of {} perps; a spot pair is {SPOT_ASSET_BASE} plus its index in spot_meta.json",
+                            leg.asset,
+                            n.dir(),
+                            perps.len()
+                        )));
+                    };
+                    protocol::AssetPrecision::perp(name.as_str(), asset.sz_decimals as usize)
+                } else {
+                    let index = (leg.asset - SPOT_ASSET_BASE) as usize;
+                    let Some((name, sz_decimals)) = spots.get(index) else {
+                        return Err(invalid(format!(
+                            "asset {} is not a spot pair: {}/spot_meta.json lists {} pairs, so spot ids run from {SPOT_ASSET_BASE} to {}",
+                            leg.asset,
+                            n.dir(),
+                            spots.len(),
+                            SPOT_ASSET_BASE as usize + spots.len().saturating_sub(1)
+                        )));
+                    };
+                    protocol::AssetPrecision::spot(name.as_str(), *sz_decimals as usize)
+                };
+                protocol::check_leg_precision(leg, &precision).map_err(invalid)?;
             }
+            Ok(())
         }
+        ExchangeAction::UpdateLeverage {
+            asset, leverage, ..
+        } => {
+            let perps = perp_universe(n).map_err(unverified_asset_metadata)?;
+            let Some((name, meta)) = perps.get(*asset as usize) else {
+                return Err(invalid(format!(
+                    "asset {asset} is not in {}/perp_meta.json's universe of {} perps",
+                    n.dir(),
+                    perps.len()
+                )));
+            };
+            protocol::check_leverage_bound(*leverage, *asset, name, meta.max_leverage)
+                .map_err(invalid)
+        }
+        _ => Ok(()),
     }
-    Ok(out)
 }
 fn asset_ids(n: Network) -> Result<std::collections::BTreeMap<String, u32>, DispatchResponse> {
     asset_metadata(n).map(|assets| {
@@ -4639,6 +4848,111 @@ mod tests {
         assert_eq!(
             resume_pending(&pending(0, true, Some(true)), "order.json", true, 10),
             Ok(true)
+        );
+    }
+
+    #[test]
+    fn perp_and_spot_universes_parse_in_index_order() {
+        let meta = json!({"universe": [
+            {"name": "SOL", "szDecimals": 2, "maxLeverage": 20},
+            {"name": "ETH", "szDecimals": 4, "maxLeverage": 25},
+            {"name": "BTC", "szDecimals": 5, "maxLeverage": 40, "onlyIsolated": false}
+        ]});
+        let perps = parse_perp_universe(&meta);
+        assert_eq!(perps.len(), 3);
+        assert_eq!(perps[2].0, "BTC");
+        assert_eq!(
+            perps[2].1,
+            PerpAsset {
+                id: 2,
+                sz_decimals: 5,
+                max_leverage: 40
+            }
+        );
+        // A perp without maxLeverage keeps the venue-wide ceiling.
+        let loose = parse_perp_universe(&json!({"universe": [{"name": "X", "szDecimals": 1}]}));
+        assert_eq!(loose[0].1.max_leverage, 50);
+        assert!(parse_perp_universe(&json!({})).is_empty());
+
+        let spot = json!({
+            "tokens": [
+                {"name": "USDC", "index": 0, "szDecimals": 8},
+                {"name": "PURR", "index": 1, "szDecimals": 0},
+                {"name": "HFUN", "index": 2, "szDecimals": 2}
+            ],
+            "universe": [
+                {"name": "PURR/USDC", "tokens": [1, 0], "index": 0},
+                {"name": "@1", "tokens": [2, 0], "index": 1}
+            ]
+        });
+        assert_eq!(
+            parse_spot_universe(&spot),
+            vec![("PURR/USDC".to_owned(), 0), ("@1".to_owned(), 2)]
+        );
+    }
+
+    #[test]
+    fn withdrawals_above_the_withdrawable_balance_are_refused() {
+        assert_eq!(withdrawable_refusal(2_000_000, "169.425561"), None);
+        assert_eq!(withdrawable_refusal(169_425_561, "169.425561"), None);
+        let refusal = withdrawable_refusal(99_999_000_000, "169.425561").unwrap();
+        assert!(refusal.contains("amount 99999 USDC exceeds"), "{refusal}");
+        assert!(refusal.contains("169.425561 USDC"), "{refusal}");
+        assert!(refusal.contains("nothing was sent"), "{refusal}");
+        // A value this Petal cannot parse is left to the venue.
+        assert_eq!(withdrawable_refusal(1, "lots"), None);
+    }
+
+    #[test]
+    fn usd_send_to_the_zero_address_is_refused_before_any_host_call() {
+        struct Route;
+        impl petal::RouteIdentity for Route {
+            const PATH: &'static str = "test";
+            const CANONICAL_PATH: &'static str = "test";
+            const PARAMS: &'static [(&'static str, usize)] = &[];
+        }
+        let ctx = Ctx::bind::<Route>(petal::RawCtx {
+            petal_root: String::new(),
+            package_hash: String::new(),
+            path: String::new(),
+            params: vec![],
+            actor: None,
+        });
+        let body = br#"{"amount":"1","destination":"0x0000000000000000000000000000000000000000"}"#;
+        let response = usd_send(&ctx, Network::Testnet, "main".into(), body);
+        assert!(
+            matches!(response, DispatchResponse::Error { code: -3, message } if message.contains("non-zero account address"))
+        );
+    }
+
+    #[test]
+    fn stale_expiry_is_refused_before_a_nonce_is_reserved() {
+        struct Route;
+        impl petal::RouteIdentity for Route {
+            const PATH: &'static str = "test";
+            const CANONICAL_PATH: &'static str = "test";
+            const PARAMS: &'static [(&'static str, usize)] = &[];
+        }
+        let ctx = Ctx::bind::<Route>(petal::RawCtx {
+            petal_root: String::new(),
+            package_hash: String::new(),
+            path: String::new(),
+            params: vec![],
+            actor: None,
+        });
+        let req = SignSubmit {
+            action: ExchangeAction::Cancel {
+                cancels: vec![protocol::CancelWire { asset: 0, oid: 42 }],
+                fast: None,
+            },
+            nonce: None,
+            vault_address: None,
+            expires_after: Some(1_000),
+        };
+        let response =
+            owner_action_write(&ctx, Network::Testnet, "main".into(), "cancel", b"{}", req);
+        assert!(
+            matches!(response, DispatchResponse::Error { code: -3, message } if message.contains("expiresAfter 1000 is not after"))
         );
     }
 

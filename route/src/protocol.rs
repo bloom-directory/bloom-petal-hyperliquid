@@ -56,6 +56,13 @@ impl Network {
             Self::Testnet => "Testnet",
         }
     }
+    /// The network's path segment under `/petals/hyperliquid/`.
+    pub fn dir(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Testnet => "testnet",
+        }
+    }
     pub fn source(self) -> &'static str {
         match self {
             Self::Mainnet => "a",
@@ -280,16 +287,142 @@ pub struct OrderWire {
 impl OrderWire {
     fn validate(&self) -> Result<(), String> {
         decimal("price", &self.price)?;
+        validate_price_figures("price", &self.price)?;
         decimal("size", &self.size)?;
         if let Some(c) = &self.cloid {
             validate_cloid(c)?;
         }
         match (&self.order_type.limit, &self.order_type.trigger) {
             (Some(_), None) => {}
-            (None, Some(trigger)) => decimal("triggerPx", &trigger.trigger_px)?,
+            (None, Some(trigger)) => {
+                decimal("triggerPx", &trigger.trigger_px)?;
+                validate_price_figures("triggerPx", &trigger.trigger_px)?;
+            }
             _ => return Err("order type must contain exactly one of limit or trigger".into()),
         }
         Ok(())
+    }
+
+    /// Every price this leg carries: the limit price, and the trigger price
+    /// of a trigger order.
+    pub fn prices(&self) -> Vec<(&'static str, &str)> {
+        let mut prices = vec![("price", self.price.as_str())];
+        if let Some(trigger) = &self.order_type.trigger {
+            prices.push(("triggerPx", trigger.trigger_px.as_str()));
+        }
+        prices
+    }
+}
+
+/// Hyperliquid's price precision: an integer is always accepted; any other
+/// price may carry at most five significant figures. The per-asset decimal
+/// bound (`6 - szDecimals` for perps, `8 - szDecimals` for spot) needs the
+/// venue's metadata and is checked in the write path, see
+/// `check_leg_precision`.
+pub const MAX_PRICE_SIGNIFICANT_FIGURES: usize = 5;
+
+/// Significant figures of a canonical decimal: its digits without leading
+/// zeros (a canonical decimal carries no trailing zeros after the point).
+pub fn significant_figures(raw: &str) -> usize {
+    raw.chars()
+        .filter(char::is_ascii_digit)
+        .skip_while(|c| *c == '0')
+        .count()
+}
+
+/// Digits after the decimal point of a canonical decimal; none for an
+/// integer.
+pub fn decimal_places(raw: &str) -> usize {
+    raw.split_once('.').map_or(0, |(_, frac)| frac.len())
+}
+
+/// Refuses a non-integer price with more than five significant figures, which
+/// the venue rejects on arrival. Runs after `decimal`, so `raw` is canonical.
+pub fn validate_price_figures(name: &str, raw: &str) -> Result<(), String> {
+    if !raw.contains('.') {
+        return Ok(());
+    }
+    let figures = significant_figures(raw);
+    if figures > MAX_PRICE_SIGNIFICANT_FIGURES {
+        return Err(format!(
+            "{name} {raw} has {figures} significant figures; Hyperliquid accepts at most {MAX_PRICE_SIGNIFICANT_FIGURES} unless the price is an integer"
+        ));
+    }
+    Ok(())
+}
+
+/// The decimal bounds one asset puts on an order leg. `price_decimals` is
+/// `6 - szDecimals` for a perp and `8 - szDecimals` for a spot pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetPrecision {
+    pub name: String,
+    pub sz_decimals: usize,
+    pub price_decimals: usize,
+}
+
+impl AssetPrecision {
+    pub fn perp(name: impl Into<String>, sz_decimals: usize) -> Self {
+        Self {
+            name: name.into(),
+            sz_decimals,
+            price_decimals: 6usize.saturating_sub(sz_decimals),
+        }
+    }
+    pub fn spot(name: impl Into<String>, sz_decimals: usize) -> Self {
+        Self {
+            name: name.into(),
+            sz_decimals,
+            price_decimals: 8usize.saturating_sub(sz_decimals),
+        }
+    }
+}
+
+/// Refuses a leg whose size or prices carry more decimals than the asset
+/// allows; the venue would reject the whole order after the ceremony.
+pub fn check_leg_precision(leg: &OrderWire, asset: &AssetPrecision) -> Result<(), String> {
+    let size_decimals = decimal_places(&leg.size);
+    if size_decimals > asset.sz_decimals {
+        return Err(format!(
+            "size {} has {size_decimals} decimals; {} (asset {}) allows at most {} (its szDecimals)",
+            leg.size, asset.name, leg.asset, asset.sz_decimals
+        ));
+    }
+    for (name, price) in leg.prices() {
+        let places = decimal_places(price);
+        if places > asset.price_decimals {
+            return Err(format!(
+                "{name} {price} has {places} decimals; {} (asset {}) allows at most {} (szDecimals {})",
+                asset.name, leg.asset, asset.price_decimals, asset.sz_decimals
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses leverage above the asset's own ceiling, which `validate` cannot
+/// see: it only bounds the venue-wide `1..=50`.
+pub fn check_leverage_bound(
+    leverage: u32,
+    asset: u32,
+    name: &str,
+    max_leverage: u32,
+) -> Result<(), String> {
+    if leverage > max_leverage {
+        return Err(format!(
+            "leverage {leverage} exceeds {name}'s maxLeverage of {max_leverage} (asset {asset}, from perp_meta.json)"
+        ));
+    }
+    Ok(())
+}
+
+/// An `expiresAfter` at or before now would be rejected by the venue on
+/// arrival, after the owner approved it.
+pub fn validate_expires_after(expires_after: Option<u64>, now_ms: u64) -> Result<(), String> {
+    match expires_after {
+        Some(expires) if expires <= now_ms => Err(format!(
+            "expiresAfter {expires} is not after the current time {now_ms} (milliseconds since the epoch); omit it or set a later time"
+        )),
+        _ => Ok(()),
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1881,6 +2014,99 @@ mod tests {
             );
         }
         assert_eq!(usdc_amount_micros("12.5"), Ok(12_500_000));
+    }
+
+    fn leg(asset: u32, price: &str, size: &str) -> OrderWire {
+        OrderWire {
+            asset,
+            is_buy: true,
+            price: price.into(),
+            size: size.into(),
+            reduce_only: false,
+            order_type: OrderTypeWire {
+                limit: Some(LimitOrderType {
+                    tif: TimeInForce::Alo,
+                }),
+                trigger: None,
+            },
+            cloid: None,
+        }
+    }
+
+    #[test]
+    fn prices_keep_five_significant_figures_unless_integer() {
+        for good in [
+            "48277",
+            "123456789",
+            "4827.5",
+            "0.00012345",
+            "1.2345",
+            "0.5",
+        ] {
+            assert!(
+                validate_price_figures("price", good).is_ok(),
+                "expected {good:?} to be accepted"
+            );
+        }
+        for bad in ["48277.5", "0.0012345678", "12345.6", "1.23456"] {
+            let error = validate_price_figures("price", bad).unwrap_err();
+            assert!(error.contains("significant figures"), "{error}");
+            assert!(error.contains(bad), "{error}");
+        }
+        assert_eq!(significant_figures("0.00012345"), 5);
+        assert_eq!(decimal_places("48277.5"), 1);
+        assert_eq!(decimal_places("48277"), 0);
+        // The leg validator applies it to both prices of a trigger order.
+        let mut trigger = leg(3, "48000", "0.0003");
+        trigger.order_type = OrderTypeWire {
+            limit: None,
+            trigger: Some(TriggerOrderType {
+                is_market: true,
+                trigger_px: "48277.5".into(),
+                tpsl: TpSl::Tp,
+            }),
+        };
+        assert!(
+            trigger
+                .validate()
+                .unwrap_err()
+                .contains("triggerPx 48277.5")
+        );
+        assert!(leg(3, "48277.5", "0.0003").validate().is_err());
+        assert!(leg(3, "48277", "0.0003").validate().is_ok());
+    }
+
+    #[test]
+    fn leg_precision_is_bounded_by_the_asset() {
+        let btc = AssetPrecision::perp("BTC", 5);
+        assert_eq!(btc.price_decimals, 1);
+        assert!(check_leg_precision(&leg(3, "48000.5", "0.00001"), &btc).is_ok());
+        let size = check_leg_precision(&leg(3, "48000", "0.000001"), &btc).unwrap_err();
+        assert!(size.contains("size 0.000001 has 6 decimals"), "{size}");
+        assert!(size.contains("szDecimals"), "{size}");
+        let price = check_leg_precision(&leg(3, "4800.12", "0.0003"), &btc).unwrap_err();
+        assert!(price.contains("price 4800.12 has 2 decimals"), "{price}");
+        assert!(price.contains("at most 1"), "{price}");
+        // Spot pairs get two more price decimals.
+        let purr = AssetPrecision::spot("PURR/USDC", 0);
+        assert_eq!(purr.price_decimals, 8);
+        assert!(check_leg_precision(&leg(10000, "0.12345", "12"), &purr).is_ok());
+        assert!(check_leg_precision(&leg(10000, "0.1", "12.5"), &purr).is_err());
+    }
+
+    #[test]
+    fn leverage_is_bounded_by_the_asset_and_expiry_by_the_clock() {
+        assert!(check_leverage_bound(40, 3, "BTC", 40).is_ok());
+        let error = check_leverage_bound(45, 3, "BTC", 40).unwrap_err();
+        assert!(
+            error.contains("leverage 45 exceeds BTC's maxLeverage of 40"),
+            "{error}"
+        );
+        assert!(validate_expires_after(None, 1_000).is_ok());
+        assert!(validate_expires_after(Some(1_001), 1_000).is_ok());
+        let error = validate_expires_after(Some(1_000), 1_000).unwrap_err();
+        assert!(error.contains("expiresAfter 1000 is not after"), "{error}");
+        assert!(validate_expires_after(Some(1), 1_000).is_err());
     }
 
     #[test]
