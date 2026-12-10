@@ -8,7 +8,9 @@ petal::route_file!(
                 "destination": "0x-prefixed account address",
                 "amount": "positive USDC decimal with at most 6 decimal places",
                 "nonce": "optional unsigned integer in milliseconds. Omit it; the Petal reserves one and reuses it when you retry the same body, so a retry cannot send twice"
-            }
+            },
+            "example": {"destination": "<0x recipient address>", "amount": "1"},
+            "success_evidence": "after the owner approves and the same body is written again, last_response.json has status ok; it holds only the latest owner exchange response for this account"
         }))
     },
     write: |ctx: &petal::Ctx, body: &[u8]| {

@@ -9,6 +9,7 @@ petal::route_file!(
                 "amount": "positive USDC decimal with at most 6 decimal places that exceeds the venue withdrawal fee",
                 "nonce": "optional unsigned integer in milliseconds. Omit it; the Petal reserves one and reuses it when you retry the same body, so a retry cannot send twice"
             },
+            "example": {"destination": "<0x Arbitrum destination address>", "amount": "5"},
             "records": "withdrawals/ lists every recorded withdrawal; withdrawals/<nonce>.json is the durable operation record (action, nonce, status approval_pending/submitted/accepted/rejected, venue response). status accepted means venue acceptance, never settlement proof"
         }))
     },

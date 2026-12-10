@@ -8,7 +8,9 @@ petal::route_file!(
                 "amount": "positive USDC decimal with at most 6 decimal places",
                 "to_perp": "true moves spot USDC into perp, false moves perp USDC into spot",
                 "nonce": "optional unsigned integer in milliseconds. Omit it; the Petal reserves one and reuses it when you retry the same body, so a retry cannot send twice"
-            }
+            },
+            "example": {"amount": "10", "to_perp": true},
+            "success_evidence": "after the owner approves and the same body is written again, users/<owner_address>/spot_state.json and clearinghouse.json show the moved USDC; read owner_address from wallets/<wallet>/<index>/address.evm"
         }))
     },
     write: |ctx: &petal::Ctx, body: &[u8]| {
