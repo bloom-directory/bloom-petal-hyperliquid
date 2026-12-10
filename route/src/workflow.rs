@@ -2074,7 +2074,9 @@ fn unverified_withdrawable(e: DispatchResponse) -> DispatchResponse {
 /// mode check, it needs the account address an owner signature has taught
 /// this Petal, and runs once: not on a resend, and not on the writes that
 /// collect a live ceremony's signature, whose refusal could strand the
-/// record at approval_pending.
+/// record at approval_pending. Only a standard-mode account is checked: in
+/// unified account or portfolio margin mode the perp clearinghouse state is
+/// not the account's balance, and the venue judges the withdrawal.
 fn preflight_withdrawable(
     n: Network,
     w: &str,
@@ -2087,6 +2089,9 @@ fn preflight_withdrawable(
     let Some(owner) = cached_owner_address(w) else {
         return Ok(());
     };
+    if live_account_abstraction(n, &owner).map_err(unverified_account_mode)? != "disabled" {
+        return Ok(());
+    }
     let state = http_json(
         n,
         "/info",
@@ -5396,6 +5401,14 @@ mod tests {
         save_json(owner_address_key(w), &TEST_OWNER, false).unwrap();
     }
 
+    fn serve_account_mode(mode: &str) {
+        crate::host::test_http_respond(
+            r#""type":"userAbstraction""#,
+            200,
+            format!("\"{mode}\"").as_bytes(),
+        );
+    }
+
     /// With the account known, a withdrawal above `withdrawable` is refused
     /// before its record exists and before any signature; the nonce is
     /// released.
@@ -5403,6 +5416,7 @@ mod tests {
     fn an_oversize_withdrawal_leaves_no_record_behind() {
         crate::host::test_reset();
         teach_owner("main");
+        serve_account_mode("disabled");
         crate::host::test_http_respond(
             r#""type":"clearinghouseState""#,
             200,
@@ -5427,8 +5441,12 @@ mod tests {
         );
         assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
         let requests = crate::host::test_http_requests();
-        assert_eq!(requests.len(), 1);
-        assert!(String::from_utf8_lossy(&requests[0].1).contains(TEST_OWNER));
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|(_, body)| String::from_utf8_lossy(body).contains(TEST_OWNER))
+        );
     }
 
     /// A withdrawal the balance covers passes the check, writes its record
@@ -5437,6 +5455,7 @@ mod tests {
     fn a_covered_withdrawal_writes_its_record_and_reaches_the_signer() {
         crate::host::test_reset();
         teach_owner("main");
+        serve_account_mode("disabled");
         crate::host::test_http_respond(
             r#""type":"clearinghouseState""#,
             200,
@@ -5477,6 +5496,7 @@ mod tests {
         assert_eq!(crate::host::store_list(&prefix, MAX_BODY).unwrap().len(), 1);
         // The owner signs elsewhere meanwhile, and the balance is short.
         teach_owner("main");
+        serve_account_mode("disabled");
         crate::host::test_http_respond(
             r#""type":"clearinghouseState""#,
             200,
@@ -5501,6 +5521,53 @@ mod tests {
         assert_eq!(left, vec![owner_address_key("main")], "{left:?}");
     }
 
+    /// The perp clearinghouse balance is the account's only in standard mode;
+    /// a unified or portfolio-margin account is left to the venue, with no
+    /// balance read, and a mode that cannot be read refuses before anything
+    /// is sent.
+    #[test]
+    fn only_a_standard_mode_account_has_its_withdrawable_checked() {
+        for mode in ["unifiedAccount", "portfolioMargin"] {
+            crate::host::test_reset();
+            teach_owner("main");
+            serve_account_mode(mode);
+            crate::host::test_http_fail(r#""type":"clearinghouseState""#, "must not be read");
+            let body = format!(r#"{{"amount":"99999","destination":"{TEST_OWNER}"}}"#);
+            let response = withdraw(
+                &test_ctx(),
+                Network::Testnet,
+                "main".into(),
+                body.as_bytes(),
+            );
+            assert_reached_signer(&response);
+            let requests = crate::host::test_http_requests();
+            assert_eq!(requests.len(), 1, "{mode}: {requests:?}");
+            assert!(String::from_utf8_lossy(&requests[0].1).contains("userAbstraction"));
+            let records = crate::host::store_list(
+                &withdraw_record_prefix(Network::Testnet, "main"),
+                MAX_BODY,
+            )
+            .unwrap();
+            assert_eq!(records.len(), 1, "{mode}");
+        }
+        crate::host::test_reset();
+        teach_owner("main");
+        crate::host::test_http_fail(r#""type":"userAbstraction""#, "timed out");
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let body = format!(r#"{{"amount":"2","destination":"{TEST_OWNER}"}}"#);
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -4, message } if message.starts_with("could not check the account's mode") && message.contains("timed out")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
+    }
+
     /// Without the account address nothing can be read, so the write goes
     /// to the venue's own check after the ceremony, as the help text says;
     /// an unreadable balance refuses saying nothing was sent.
@@ -5519,6 +5586,7 @@ mod tests {
 
         crate::host::test_reset();
         teach_owner("main");
+        serve_account_mode("disabled");
         crate::host::test_http_fail(r#""type":"clearinghouseState""#, "timed out");
         let before = crate::host::store_list("", MAX_BODY).unwrap();
         let response = withdraw(
