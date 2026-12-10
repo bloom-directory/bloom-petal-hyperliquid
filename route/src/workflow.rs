@@ -542,6 +542,21 @@ fn nonce_was_sent(key: Option<&str>) -> Result<bool, DispatchResponse> {
         .is_some_and(|record| record.submitted != Some(false)))
 }
 
+/// Whether the body under `key` still awaits the checks that precede its
+/// ceremony: nothing has been sent under its nonce and no ceremony is live
+/// for it. The writes that collect an owner's signature repeat the body,
+/// and running the checks again on them would refuse what the owner is
+/// approving, without being able to release the nonce the ceremony holds.
+fn awaiting_first_check(key: Option<&str>) -> Result<bool, DispatchResponse> {
+    if nonce_was_sent(key)? {
+        return Ok(false);
+    }
+    let Some(key) = key else {
+        return Ok(true);
+    };
+    Ok(load_json::<PendingNonce>(key.to_owned())?.is_none_or(|record| record.action_id.is_none()))
+}
+
 /// Forget a nonce record, so the next `owner_nonce` for the same body
 /// reserves a fresh nonce.
 ///
@@ -774,9 +789,6 @@ pub fn owner_action_write(
     if let Err(error) = validate_owner_target(&req) {
         return invalid(error);
     }
-    if let Err(error) = protocol::validate_expires_after(req.expires_after, crate::host::now_ms()) {
-        return invalid(error);
-    }
     // The claim (and with it every market and bound refusal) comes before the
     // nonce and the ceremony, so an order this Petal will refuse anyway
     // neither reserves a nonce nor sends the owner to approve its builder.
@@ -815,11 +827,21 @@ pub fn owner_action_write(
         Ok(sent) => sent,
         Err(e) => return e,
     };
-    // What the venue's asset metadata would refuse is refused here first,
-    // so the owner is not asked to approve an order or leverage change the
-    // venue then rejects; a retry of a sent nonce goes straight back out.
-    if !sent && let Err(e) = venue_preflight(n, &req.action) {
-        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
+    // What the clock or the venue's asset metadata would refuse is refused
+    // here first, so the owner is not asked to approve what the venue then
+    // rejects. Once only: a retry of a sent nonce goes straight back out, and
+    // the writes that collect a live ceremony's signature are not re-checked.
+    let first_check = match awaiting_first_check(pending_nonce_key.as_deref()) {
+        Ok(first) => first,
+        Err(e) => return e,
+    };
+    if first_check {
+        if let Err(e) = protocol::validate_expires_after(req.expires_after, crate::host::now_ms()) {
+            return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), invalid(e));
+        }
+        if let Err(e) = venue_preflight(n, &req.action) {
+            return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
+        }
     }
     let check_builder_cap = req.action.carries_builder() && !sent;
     // Refuse an unapproved builder before the ceremony whenever the owner
@@ -2048,14 +2070,16 @@ fn unverified_withdrawable(e: DispatchResponse) -> DispatchResponse {
 /// Refuses, before the ceremony and before the durable operation record is
 /// written, a withdrawal above the account's withdrawable balance. Like the
 /// mode check, it needs the account address an owner signature has taught
-/// this Petal, and runs only before a first send.
+/// this Petal, and runs once: not on a resend, and not on the writes that
+/// collect a live ceremony's signature, whose refusal could strand the
+/// record at approval_pending.
 fn preflight_withdrawable(
     n: Network,
     w: &str,
     pending_nonce_key: Option<&str>,
     amount_micros: u64,
 ) -> Result<(), DispatchResponse> {
-    if nonce_was_sent(pending_nonce_key)? {
+    if !awaiting_first_check(pending_nonce_key)? {
         return Ok(());
     }
     let Some(owner) = cached_owner_address(w) else {
@@ -3161,6 +3185,15 @@ fn session_submit(
         }
         return ok_write();
     }
+    // A stale deadline is refused before a nonce is reserved for it; a body
+    // that already has one is a retry, which the venue settles, and an
+    // explicit nonce is the caller's own assertion of freshness.
+    if explicit_nonce.is_none()
+        && stored_nonce.is_none()
+        && let Err(e) = protocol::validate_expires_after(expires, crate::host::now_ms())
+    {
+        return invalid(e);
+    }
     if let Err(e) = verify_live_session_leverage(n, s, &action) {
         return e;
     }
@@ -3321,9 +3354,6 @@ pub fn session_action_write(
     if let Err(error) = validate_session_target(&req) {
         return denied(error);
     }
-    if let Err(error) = protocol::validate_expires_after(req.expires_after, crate::host::now_ms()) {
-        return invalid(error);
-    }
     let mut s = match active_session(n, w, id) {
         Ok(session) => session,
         Err(response) => return response,
@@ -3462,10 +3492,12 @@ fn perp_universe(n: Network) -> Result<Vec<(String, PerpAsset)>, DispatchRespons
         json!({"type":"meta"}),
     )?))
 }
-/// The spot universe of a `spotMeta` response in index order: a spot leg's
-/// `a` is 10000 plus the pair's index here. Each entry is the pair's name and
-/// its base token's `szDecimals`.
-fn parse_spot_universe(v: &Value) -> Vec<(String, u32)> {
+/// The spot universe of a `spotMeta` response keyed by each pair's `index`
+/// field: a spot leg's `a` is `SPOT_ASSET_ID_OFFSET` plus that index, which
+/// is not the pair's position in the array (the list has gaps, and most
+/// pairs sit at another position). Each entry is the pair's name and its
+/// base token's `szDecimals`.
+fn parse_spot_universe(v: &Value) -> std::collections::BTreeMap<u32, (String, u32)> {
     let tokens = v
         .get("tokens")
         .and_then(Value::as_array)
@@ -3485,22 +3517,31 @@ fn parse_spot_universe(v: &Value) -> Vec<(String, u32)> {
         })
         .unwrap_or_default();
     let Some(universe) = v.get("universe").and_then(Value::as_array) else {
-        return Vec::new();
+        return std::collections::BTreeMap::new();
     };
     universe
         .iter()
         .filter_map(|pair| {
             let name = pair.get("name").and_then(Value::as_str)?;
+            let index = pair
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())?;
             let base = pair
                 .get("tokens")
                 .and_then(Value::as_array)
                 .and_then(|pair_tokens| pair_tokens.first())
                 .and_then(Value::as_u64)?;
-            Some((name.to_owned(), tokens.get(&base).copied().unwrap_or(0)))
+            Some((
+                index,
+                (name.to_owned(), tokens.get(&base).copied().unwrap_or(0)),
+            ))
         })
         .collect()
 }
-fn spot_universe(n: Network) -> Result<Vec<(String, u32)>, DispatchResponse> {
+fn spot_universe(
+    n: Network,
+) -> Result<std::collections::BTreeMap<u32, (String, u32)>, DispatchResponse> {
     Ok(parse_spot_universe(&http_json(
         n,
         "/info",
@@ -3522,51 +3563,54 @@ fn unverified_asset_metadata(e: DispatchResponse) -> DispatchResponse {
     ))
 }
 
-/// The first spot asset id: a spot pair's `a` is 10000 plus its index in
-/// `spotMeta`.
-const SPOT_ASSET_BASE: u32 = 10_000;
-
 /// Refuses, before any ceremony, an action the venue would reject against
 /// its asset metadata: an unknown asset id, a size or price with more
 /// decimals than the asset allows, or leverage above the asset's ceiling.
-/// Runs only before a first send; a resend repeats what already reached the
-/// venue, whose answer is then the only one that counts.
+/// Only core perps (`meta`) and spot pairs (`spotMeta`) are checked; a
+/// HIP-3 perp or outcome market has its deployer's own metadata, and the
+/// venue judges it. Runs once per body, before its first send.
 fn venue_preflight(n: Network, action: &ExchangeAction) -> Result<(), DispatchResponse> {
     match action {
         ExchangeAction::Order { orders, .. } => {
-            let perps = if orders.iter().any(|leg| leg.asset < SPOT_ASSET_BASE) {
+            let perps = if orders
+                .iter()
+                .any(|leg| protocol::is_core_perp_asset(leg.asset))
+            {
                 perp_universe(n).map_err(unverified_asset_metadata)?
             } else {
                 Vec::new()
             };
-            let spots = if orders.iter().any(|leg| leg.asset >= SPOT_ASSET_BASE) {
+            let spots = if orders.iter().any(|leg| protocol::is_spot_asset(leg.asset)) {
                 spot_universe(n).map_err(unverified_asset_metadata)?
             } else {
-                Vec::new()
+                std::collections::BTreeMap::new()
             };
             for leg in orders {
-                let precision = if leg.asset < SPOT_ASSET_BASE {
+                let precision = if protocol::is_core_perp_asset(leg.asset) {
                     let Some((name, asset)) = perps.get(leg.asset as usize) else {
                         return Err(invalid(format!(
-                            "asset {} is not in {}/perp_meta.json's universe of {} perps; a spot pair is {SPOT_ASSET_BASE} plus its index in spot_meta.json",
+                            "asset {} is not in {}/perp_meta.json's universe of {} perps; a spot pair is {} plus its index field in spot_meta.json",
                             leg.asset,
                             n.dir(),
-                            perps.len()
+                            perps.len(),
+                            protocol::SPOT_ASSET_ID_OFFSET
                         )));
                     };
                     protocol::AssetPrecision::perp(name.as_str(), asset.sz_decimals as usize)
-                } else {
-                    let index = (leg.asset - SPOT_ASSET_BASE) as usize;
-                    let Some((name, sz_decimals)) = spots.get(index) else {
+                } else if protocol::is_spot_asset(leg.asset) {
+                    let index = leg.asset - protocol::SPOT_ASSET_ID_OFFSET;
+                    let Some((name, sz_decimals)) = spots.get(&index) else {
                         return Err(invalid(format!(
-                            "asset {} is not a spot pair: {}/spot_meta.json lists {} pairs, so spot ids run from {SPOT_ASSET_BASE} to {}",
+                            "asset {} is not {} plus the index of any pair in {}/spot_meta.json; the index is each pair's index field, not its position, and {} pairs are listed",
                             leg.asset,
+                            protocol::SPOT_ASSET_ID_OFFSET,
                             n.dir(),
-                            spots.len(),
-                            SPOT_ASSET_BASE as usize + spots.len().saturating_sub(1)
+                            spots.len()
                         )));
                     };
                     protocol::AssetPrecision::spot(name.as_str(), *sz_decimals as usize)
+                } else {
+                    continue;
                 };
                 protocol::check_leg_precision(leg, &precision).map_err(invalid)?;
             }
@@ -3575,6 +3619,9 @@ fn venue_preflight(n: Network, action: &ExchangeAction) -> Result<(), DispatchRe
         ExchangeAction::UpdateLeverage {
             asset, leverage, ..
         } => {
+            if !protocol::is_core_perp_asset(*asset) {
+                return Ok(());
+            }
             let perps = perp_universe(n).map_err(unverified_asset_metadata)?;
             let Some((name, meta)) = perps.get(*asset as usize) else {
                 return Err(invalid(format!(
@@ -4874,21 +4921,51 @@ mod tests {
         assert_eq!(loose[0].1.max_leverage, 50);
         assert!(parse_perp_universe(&json!({})).is_empty());
 
+        // Pairs are keyed by their index field, which the venue's asset id
+        // uses; position 1 here is index 2, and index 1 is a gap.
         let spot = json!({
             "tokens": [
                 {"name": "USDC", "index": 0, "szDecimals": 8},
                 {"name": "PURR", "index": 1, "szDecimals": 0},
-                {"name": "HFUN", "index": 2, "szDecimals": 2}
+                {"name": "HFUN", "index": 3, "szDecimals": 2}
             ],
             "universe": [
                 {"name": "PURR/USDC", "tokens": [1, 0], "index": 0},
-                {"name": "@1", "tokens": [2, 0], "index": 1}
+                {"name": "@2", "tokens": [3, 0], "index": 2}
             ]
         });
-        assert_eq!(
-            parse_spot_universe(&spot),
-            vec![("PURR/USDC".to_owned(), 0), ("@1".to_owned(), 2)]
-        );
+        let spots = parse_spot_universe(&spot);
+        assert_eq!(spots.len(), 2);
+        assert_eq!(spots[&0], ("PURR/USDC".to_owned(), 0));
+        assert_eq!(spots[&2], ("@2".to_owned(), 2));
+        assert!(!spots.contains_key(&1));
+    }
+
+    #[test]
+    fn a_body_is_checked_once_before_its_ceremony() {
+        crate::host::test_reset();
+        let key = "testnet/w/0/pending/abc".to_owned();
+        assert!(awaiting_first_check(None).unwrap());
+        assert!(awaiting_first_check(Some(&key)).unwrap());
+        let mut record = PendingNonce {
+            nonce: 7,
+            expires_ms: 1_700_000_300_000,
+            action_id: None,
+            completed: false,
+            submitted: Some(false),
+        };
+        save_json(key.clone(), &record, false).unwrap();
+        assert!(awaiting_first_check(Some(&key)).unwrap());
+        // A live ceremony for the body: the owner is approving what was
+        // already checked, and the writes collecting the signature pass.
+        record.action_id = Some("ceremony".into());
+        save_json(key.clone(), &record, false).unwrap();
+        assert!(!awaiting_first_check(Some(&key)).unwrap());
+        // A nonce that reached the venue is never re-checked either.
+        record.action_id = None;
+        record.submitted = Some(true);
+        save_json(key.clone(), &record, false).unwrap();
+        assert!(!awaiting_first_check(Some(&key)).unwrap());
     }
 
     #[test]
@@ -4926,7 +5003,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_expiry_is_refused_before_a_nonce_is_reserved() {
+    fn stale_expiry_is_refused_before_the_ceremony() {
         struct Route;
         impl petal::RouteIdentity for Route {
             const PATH: &'static str = "test";
