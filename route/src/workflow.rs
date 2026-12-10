@@ -837,13 +837,15 @@ pub fn owner_action_write(
             return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
         }
     }
-    let check_builder_cap = req.action.carries_builder() && first_check;
     // Refuse an unapproved builder before the ceremony whenever the owner
     // address is already known from an earlier signature, so the owner is
-    // not asked for a passkey tap the venue would then make pointless. The
-    // authoritative check on the recovered signer still runs below, so the
-    // writes that collect a live ceremony's signature skip this one.
-    if check_builder_cap
+    // not asked for a passkey tap the venue would then make pointless. Once
+    // per body, like the checks above; the authoritative check on the
+    // recovered signer below runs on every first send, the write that
+    // collects a live ceremony's signature included, and only a resend of
+    // a sent nonce skips it.
+    if req.action.carries_builder()
+        && first_check
         && let Some(owner_address) = cached_owner_address(&w)
         && let Err(e) = ensure_builder_fee_is_approved(n, &owner_address, &req.action)
     {
@@ -869,7 +871,12 @@ pub fn owner_action_write(
         Ok(address) => address,
         Err(e) => return e,
     };
-    if check_builder_cap
+    let sent = match nonce_was_sent(pending_nonce_key.as_deref()) {
+        Ok(sent) => sent,
+        Err(e) => return e,
+    };
+    if req.action.carries_builder()
+        && !sent
         && let Err(e) = ensure_builder_fee_is_approved(n, &owner_address, &req.action)
     {
         return e;
@@ -2355,9 +2362,11 @@ pub fn withdraw(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
         if record
             .as_ref()
             .is_some_and(|existing| existing.status == "approval_pending")
-            && let Err(e) = crate::host::store_del(&op_key)
         {
-            return backend(e.message());
+            match crate::host::store_del(&op_key) {
+                Ok(()) | Err(SdkError::Host(HostStatus::NotFound)) => {}
+                Err(e) => return backend(e.message()),
+            }
         }
         return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
     }
@@ -5295,6 +5304,93 @@ mod tests {
     }
 
     const TEST_OWNER: &str = "0x48aa5c2f0a2a7d1e9b3c4d5e6f708192a3b4c512";
+
+    fn btc_builder_order() -> ExchangeAction {
+        serde_json::from_value(json!({
+            "type": "order",
+            "orders": [{"a": 3, "b": true, "p": "40000", "s": "0.001", "r": false, "t": {"limit": {"tif": "Gtc"}}}],
+            "grouping": "na",
+            "builder": {"b": TEST_OWNER, "f": 10}
+        }))
+        .unwrap()
+    }
+
+    /// The builder-cap precheck runs once per body, before the ceremony, and
+    /// not again on the write that collects the signature; that write goes
+    /// to the signer, after which the authoritative check on the recovered
+    /// address runs (not reachable here: signing is not faked).
+    #[test]
+    fn the_builder_cap_precheck_runs_once_before_the_ceremony() {
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_testnet_metadata();
+        crate::host::test_http_respond(r#""type":"maxBuilderFee""#, 200, b"0");
+        let body = b"{\"builder\":true}";
+        let request = || SignSubmit {
+            action: btc_builder_order(),
+            nonce: None,
+            vault_address: None,
+            expires_after: None,
+        };
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let response = owner_action_write(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            "builder_order",
+            body,
+            request(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { message, .. } if message.contains("not yet approved")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
+        // With the cap approved the first write passes the precheck and
+        // reaches the signer after reading meta and the cap.
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_testnet_metadata();
+        crate::host::test_http_respond(r#""type":"maxBuilderFee""#, 200, b"10");
+        let response = owner_action_write(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            "builder_order",
+            body,
+            request(),
+        );
+        assert_reached_signer(&response);
+        assert_eq!(crate::host::test_http_requests().len(), 2);
+        // Collecting a live ceremony's signature reads nothing, even with the
+        // cap since revoked: the check after the signature is the venue's
+        // and this Petal's last word, not a precheck that cannot release.
+        crate::host::test_reset();
+        teach_owner("main");
+        crate::host::test_http_respond(r#""type":"maxBuilderFee""#, 200, b"0");
+        save_json(
+            owner_nonce_key(Network::Testnet, "main", "builder_order", body),
+            &PendingNonce {
+                nonce: 1_700_000_000_123,
+                expires_ms: u64::MAX,
+                action_id: Some("ceremony".into()),
+                completed: false,
+                submitted: Some(false),
+            },
+            false,
+        )
+        .unwrap();
+        let response = owner_action_write(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            "builder_order",
+            body,
+            request(),
+        );
+        assert_reached_signer(&response);
+        assert!(crate::host::test_http_requests().is_empty());
+    }
 
     fn teach_owner(w: &str) {
         save_json(owner_address_key(w), &TEST_OWNER, false).unwrap();

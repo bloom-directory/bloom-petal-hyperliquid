@@ -191,8 +191,8 @@ for spot legs) and refuse an asset id outside the universe, a size with more
 than `szDecimals` decimals, or a price with more than `6 - szDecimals` decimals
 (`8 - szDecimals` for spot) or more than five significant figures;
 `update_leverage.json` refuses leverage above the asset's `maxLeverage`; and an
-`expiresAfter` at or before now is refused on every owner write and on a
-session write's first implicit-nonce reservation. A spot pair is looked up
+`expiresAfter` at or before now is refused on every owner write route and on
+a session write's first implicit-nonce reservation. A spot pair is looked up
 by its `index` field in `spotMeta`, which is what `10000 + index` means on the
 venue; that is not the pair's position in the array, which has gaps. HIP-3
 perps and outcome markets have their deployer's own metadata and are left to
@@ -201,7 +201,9 @@ was sent. These checks run once per body, before its first send: a retry of a
 nonce that reached the venue goes straight back out, and the writes that
 collect a live ceremony's signature are not re-checked, since a refusal there
 could not release the nonce the ceremony holds; the builder-cap and
-account-mode prechecks follow the same rule. The
+account-mode prechecks follow the same rule. After the ceremony the builder
+cap is checked again against the recovered signer on every first send, while
+a mode switched meanwhile is the venue's refusal to give. The
 signed `user` must be the signing wallet: the route takes it from the body or
 from the owner address recovered from an earlier signature, and refuses to
 submit when the recovered signer is anyone else. An explicit `user` is not

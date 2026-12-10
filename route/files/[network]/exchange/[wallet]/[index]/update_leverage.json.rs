@@ -9,7 +9,7 @@ petal::route_file!(
             "fields": {
                 "action": {
                     "type": "required string: \"updateLeverage\"",
-                    "asset": "required perp asset_id from <network>/asset_contexts/<COIN>.json; a core perp id outside perp_meta.json's universe is refused here before any ceremony, while a HIP-3 id (100000 and up) is left to the venue",
+                    "asset": "required perp asset_id from <network>/asset_contexts/<COIN>.json; a core perp id (below 10000) outside perp_meta.json's universe is refused here before any ceremony, while any other id is left to the venue",
                     "isCross": "required boolean: true for cross margin, false for isolated",
                     "leverage": "required integer 1..=50, at most the asset's maxLeverage from <network>/perp_meta.json; more is refused here before any ceremony"
                 }
