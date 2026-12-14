@@ -184,9 +184,12 @@ same recovered address lets `builder_order.json` refuse an unapproved builder
 before the ceremony rather than after it, and `withdraw.json` refuse an amount
 above the account's `withdrawable` before its operation record is written,
 removing one an earlier attempt left behind; that balance is read only for an
-account in standard mode, since in unified account or portfolio margin mode
-the perp clearinghouse state is not the account's balance and the venue judges
-the withdrawal. A
+account whose `userAbstraction` reads `disabled` (standard mode), since in
+unified account or portfolio margin mode the perp clearinghouse state is not
+the account's balance and a reading this Petal does not know, `default`
+included, may mean either, so every other reading leaves the withdrawal to
+the venue; a mode that cannot be read refuses, saying nothing was sent, like
+the transfers' mode check. A
 wallet that has never signed through this Petal gets the venue's refusal after
 the ceremony instead. Checks that need no address run for every wallet before
 the ceremony: `order.json` and `builder_order.json` read `meta` (and `spotMeta`

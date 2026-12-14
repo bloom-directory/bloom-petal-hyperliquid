@@ -2074,9 +2074,13 @@ fn unverified_withdrawable(e: DispatchResponse) -> DispatchResponse {
 /// mode check, it needs the account address an owner signature has taught
 /// this Petal, and runs once: not on a resend, and not on the writes that
 /// collect a live ceremony's signature, whose refusal could strand the
-/// record at approval_pending. Only a standard-mode account is checked: in
-/// unified account or portfolio margin mode the perp clearinghouse state is
-/// not the account's balance, and the venue judges the withdrawal.
+/// record at approval_pending. Only an account whose mode reads `disabled`,
+/// Hyperliquid's standard mode, is checked: in unified account or portfolio
+/// margin mode the perp clearinghouse state is not the account's balance,
+/// and a reading this Petal does not know, `default` included, may mean
+/// either, so every other reading leaves the withdrawal to the venue. A mode
+/// that cannot be read refuses, saying nothing was sent, like the transfers'
+/// mode check.
 fn preflight_withdrawable(
     n: Network,
     w: &str,
@@ -2089,7 +2093,7 @@ fn preflight_withdrawable(
     let Some(owner) = cached_owner_address(w) else {
         return Ok(());
     };
-    if live_account_abstraction(n, &owner).map_err(unverified_account_mode)? != "disabled" {
+    if !account_mode_is_standard(n, &owner)? {
         return Ok(());
     }
     let state = http_json(
@@ -2105,6 +2109,19 @@ fn preflight_withdrawable(
         Some(reason) => Err(invalid(reason)),
         None => Ok(()),
     }
+}
+
+/// Whether the account's mode reads `disabled`. An answer that is not a
+/// string is a reading this Petal does not know, not a failed read, and
+/// counts as any other unknown mode: the venue judges the withdrawal.
+fn account_mode_is_standard(n: Network, account: &str) -> Result<bool, DispatchResponse> {
+    let mode = http_json(
+        n,
+        "/info",
+        json!({"type": "userAbstraction", "user": account}),
+    )
+    .map_err(unverified_account_mode)?;
+    Ok(mode.as_str() == Some("disabled"))
 }
 
 fn withdraw_record_prefix(n: Network, w: &str) -> String {
@@ -5522,15 +5539,24 @@ mod tests {
     }
 
     /// The perp clearinghouse balance is the account's only in standard mode;
-    /// a unified or portfolio-margin account is left to the venue, with no
-    /// balance read, and a mode that cannot be read refuses before anything
-    /// is sent.
+    /// a unified or portfolio-margin account, one whose reading this Petal
+    /// does not know (`default` included) and one whose answer is not even a
+    /// string are all left to the venue, with no balance read. A mode that
+    /// cannot be read refuses before anything is sent.
     #[test]
     fn only_a_standard_mode_account_has_its_withdrawable_checked() {
-        for mode in ["unifiedAccount", "portfolioMargin"] {
+        let unknown_shape = br#"{"abstraction":"disabled"}"#;
+        for mode in [
+            "\"unifiedAccount\"",
+            "\"portfolioMargin\"",
+            "\"default\"",
+            "\"dexAbstraction\"",
+            "\"someFutureMode\"",
+            std::str::from_utf8(unknown_shape).unwrap(),
+        ] {
             crate::host::test_reset();
             teach_owner("main");
-            serve_account_mode(mode);
+            crate::host::test_http_respond(r#""type":"userAbstraction""#, 200, mode.as_bytes());
             crate::host::test_http_fail(r#""type":"clearinghouseState""#, "must not be read");
             let body = format!(r#"{{"amount":"99999","destination":"{TEST_OWNER}"}}"#);
             let response = withdraw(
