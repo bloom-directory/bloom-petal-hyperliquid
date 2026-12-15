@@ -2052,15 +2052,32 @@ fn validate_withdraw_request(req: &Withdraw) -> Result<(u64, Address), DispatchR
 /// The refusal for a withdrawal the account cannot cover, from the
 /// `withdrawable` field of its clearinghouse state. A value this Petal cannot
 /// parse is left to the venue rather than refused; "0.0", the venue's empty
-/// account, parses as a balance of nothing and refuses every amount.
+/// account, parses as a balance of nothing and refuses every amount, a
+/// negative reading covers nothing either, and decimals past the sixth are
+/// dropped, since the amount has at most six and the comparison is the same.
 fn withdrawable_refusal(amount_micros: u64, withdrawable: &str) -> Option<String> {
-    let available = protocol::usdc_balance_micros(withdrawable).ok()?;
+    let available = venue_balance_micros(withdrawable)?;
     (amount_micros > available).then(|| {
         format!(
             "amount {} USDC exceeds the account's withdrawable balance of {withdrawable} USDC (users/<account>/clearinghouse.json withdrawable); nothing was sent",
             micros_decimal(amount_micros)
         )
     })
+}
+
+/// A USDC balance as the venue reports it, in micros, or `None` for a value
+/// this Petal cannot read. A negative balance is nothing to draw on, and a
+/// seventh decimal and beyond cannot change whether a six-decimal amount
+/// exceeds it.
+fn venue_balance_micros(raw: &str) -> Option<u64> {
+    if raw.starts_with('-') {
+        return Some(0);
+    }
+    let truncated = match raw.split_once('.') {
+        Some((whole, fraction)) if fraction.len() > 6 => format!("{whole}.{}", &fraction[..6]),
+        _ => raw.to_owned(),
+    };
+    protocol::usdc_balance_micros(&truncated).ok()
 }
 
 fn unverified_withdrawable(e: DispatchResponse) -> DispatchResponse {
@@ -3483,40 +3500,44 @@ fn value_string(v: &Value) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PerpAsset {
     id: u32,
-    sz_decimals: u32,
+    /// `None` when the venue's value is not a whole number this Petal can
+    /// read: the leg's precision is then the venue's to judge, never checked
+    /// against a substitute.
+    sz_decimals: Option<u32>,
     /// The asset's own leverage ceiling; `validate` only bounds the
-    /// venue-wide `1..=50`.
-    max_leverage: u32,
+    /// venue-wide `1..=50`. `None` when absent, zero or unreadable, and the
+    /// venue then judges the leverage.
+    max_leverage: Option<u32>,
 }
 /// The perp universe of a `meta` response in index order: an order leg's `a`
-/// and `updateLeverage`'s `asset` index this list.
-fn parse_perp_universe(v: &Value) -> Vec<(String, PerpAsset)> {
+/// and `updateLeverage`'s `asset` index this list, so every entry keeps its
+/// position, and one without a readable name keeps it under `None` rather
+/// than shifting every asset after it onto its neighbour's metadata.
+fn parse_perp_universe(v: &Value) -> Vec<(Option<String>, PerpAsset)> {
     let Some(universe) = v.get("universe").and_then(Value::as_array) else {
         return Vec::new();
     };
     universe
         .iter()
         .enumerate()
-        .filter_map(|(i, item)| {
-            let name = item.get("name").and_then(Value::as_str)?;
-            let field = |key: &str, default: u32| {
+        .map(|(i, item)| {
+            let field = |key: &str| {
                 item.get(key)
                     .and_then(Value::as_u64)
                     .and_then(|value| u32::try_from(value).ok())
-                    .unwrap_or(default)
             };
-            Some((
-                name.to_owned(),
+            (
+                item.get("name").and_then(Value::as_str).map(str::to_owned),
                 PerpAsset {
                     id: i as u32,
-                    sz_decimals: field("szDecimals", 0),
-                    max_leverage: field("maxLeverage", 50),
+                    sz_decimals: field("szDecimals"),
+                    max_leverage: field("maxLeverage").filter(|ceiling| *ceiling > 0),
                 },
-            ))
+            )
         })
         .collect()
 }
-fn perp_universe(n: Network) -> Result<Vec<(String, PerpAsset)>, DispatchResponse> {
+fn perp_universe(n: Network) -> Result<Vec<(Option<String>, PerpAsset)>, DispatchResponse> {
     Ok(parse_perp_universe(&http_json(
         n,
         "/info",
@@ -3527,8 +3548,10 @@ fn perp_universe(n: Network) -> Result<Vec<(String, PerpAsset)>, DispatchRespons
 /// field: a spot leg's `a` is `SPOT_ASSET_ID_OFFSET` plus that index, which
 /// is not the pair's position in the array (the list has gaps, and most
 /// pairs sit at another position). Each entry is the pair's name and its
-/// base token's `szDecimals`.
-fn parse_spot_universe(v: &Value) -> std::collections::BTreeMap<u32, (String, u32)> {
+/// base token's `szDecimals`, `None` when the token is not listed or its
+/// value is not a whole number this Petal can read: the venue then judges
+/// the leg's precision.
+fn parse_spot_universe(v: &Value) -> std::collections::BTreeMap<u32, (String, Option<u32>)> {
     let tokens = v
         .get("tokens")
         .and_then(Value::as_array)
@@ -3540,8 +3563,7 @@ fn parse_spot_universe(v: &Value) -> std::collections::BTreeMap<u32, (String, u3
                     let sz_decimals = token
                         .get("szDecimals")
                         .and_then(Value::as_u64)
-                        .and_then(|value| u32::try_from(value).ok())
-                        .unwrap_or(0);
+                        .and_then(|value| u32::try_from(value).ok());
                     Some((index, sz_decimals))
                 })
                 .collect::<std::collections::BTreeMap<_, _>>()
@@ -3565,14 +3587,14 @@ fn parse_spot_universe(v: &Value) -> std::collections::BTreeMap<u32, (String, u3
                 .and_then(Value::as_u64)?;
             Some((
                 index,
-                (name.to_owned(), tokens.get(&base).copied().unwrap_or(0)),
+                (name.to_owned(), tokens.get(&base).copied().flatten()),
             ))
         })
         .collect()
 }
 fn spot_universe(
     n: Network,
-) -> Result<std::collections::BTreeMap<u32, (String, u32)>, DispatchResponse> {
+) -> Result<std::collections::BTreeMap<u32, (String, Option<u32>)>, DispatchResponse> {
     Ok(parse_spot_universe(&http_json(
         n,
         "/info",
@@ -3582,7 +3604,10 @@ fn spot_universe(
 fn asset_metadata(
     n: Network,
 ) -> Result<std::collections::BTreeMap<String, PerpAsset>, DispatchResponse> {
-    Ok(perp_universe(n)?.into_iter().collect())
+    Ok(perp_universe(n)?
+        .into_iter()
+        .filter_map(|(name, asset)| Some((name?, asset)))
+        .collect())
 }
 
 /// Says that the action was not sent, which the transport error cannot say
@@ -3599,7 +3624,8 @@ fn unverified_asset_metadata(e: DispatchResponse) -> DispatchResponse {
 /// decimals than the asset allows, or leverage above the asset's ceiling.
 /// Only core perps (`meta`) and spot pairs (`spotMeta`) are checked; a
 /// HIP-3 perp or outcome market has its deployer's own metadata, and the
-/// venue judges it. Runs once per body, before its first send.
+/// venue judges it, as it judges a leg whose `szDecimals` or ceiling this
+/// Petal could not read. Runs once per body, before its first send.
 fn venue_preflight(n: Network, action: &ExchangeAction) -> Result<(), DispatchResponse> {
     match action {
         ExchangeAction::Order { orders, .. } => {
@@ -3627,7 +3653,13 @@ fn venue_preflight(n: Network, action: &ExchangeAction) -> Result<(), DispatchRe
                             protocol::SPOT_ASSET_ID_OFFSET
                         )));
                     };
-                    protocol::AssetPrecision::perp(name.as_str(), asset.sz_decimals as usize)
+                    let Some(sz_decimals) = asset.sz_decimals else {
+                        continue;
+                    };
+                    let name = name
+                        .clone()
+                        .unwrap_or_else(|| format!("asset {}", leg.asset));
+                    protocol::AssetPrecision::perp(name, sz_decimals as usize)
                 } else if protocol::is_spot_asset(leg.asset) {
                     let index = leg.asset - protocol::SPOT_ASSET_ID_OFFSET;
                     let Some((name, sz_decimals)) = spots.get(&index) else {
@@ -3639,7 +3671,10 @@ fn venue_preflight(n: Network, action: &ExchangeAction) -> Result<(), DispatchRe
                             spots.len()
                         )));
                     };
-                    protocol::AssetPrecision::spot(name.as_str(), *sz_decimals as usize)
+                    let Some(sz_decimals) = *sz_decimals else {
+                        continue;
+                    };
+                    protocol::AssetPrecision::spot(name.as_str(), sz_decimals as usize)
                 } else {
                     continue;
                 };
@@ -3661,8 +3696,11 @@ fn venue_preflight(n: Network, action: &ExchangeAction) -> Result<(), DispatchRe
                     perps.len()
                 )));
             };
-            protocol::check_leverage_bound(*leverage, *asset, name, meta.max_leverage)
-                .map_err(invalid)
+            let Some(ceiling) = meta.max_leverage else {
+                return Ok(());
+            };
+            let name = name.clone().unwrap_or_else(|| format!("asset {asset}"));
+            protocol::check_leverage_bound(*leverage, *asset, &name, ceiling).map_err(invalid)
         }
         _ => Ok(()),
     }
@@ -3826,7 +3864,7 @@ fn session_close_all(
             let Some(mid) = mids.get(coin).and_then(value_string) else {
                 continue;
             };
-            let price = match close_price(&mid, buy, asset.sz_decimals) {
+            let price = match close_price(&mid, buy, asset.sz_decimals.unwrap_or(0)) {
                 Ok(v) => v,
                 Err(e) => return invalid(e),
             };
@@ -4946,18 +4984,34 @@ mod tests {
         ]});
         let perps = parse_perp_universe(&meta);
         assert_eq!(perps.len(), 3);
-        assert_eq!(perps[2].0, "BTC");
+        assert_eq!(perps[2].0.as_deref(), Some("BTC"));
         assert_eq!(
             perps[2].1,
             PerpAsset {
                 id: 2,
-                sz_decimals: 5,
-                max_leverage: 40
+                sz_decimals: Some(5),
+                max_leverage: Some(40)
             }
         );
-        // A perp without maxLeverage keeps the venue-wide ceiling.
-        let loose = parse_perp_universe(&json!({"universe": [{"name": "X", "szDecimals": 1}]}));
-        assert_eq!(loose[0].1.max_leverage, 50);
+        // A perp without maxLeverage, or with a ceiling of zero, leaves its
+        // leverage to the venue; a value that is not a whole number leaves
+        // its precision there too; a nameless entry keeps its position.
+        let loose = parse_perp_universe(&json!({"universe": [
+            {"name": "X", "szDecimals": 1},
+            {"szDecimals": "5", "maxLeverage": 0},
+            {"name": "Z", "szDecimals": 2, "maxLeverage": 10}
+        ]}));
+        assert_eq!(loose[0].1.max_leverage, None);
+        assert_eq!(loose[1].0, None);
+        assert_eq!(
+            loose[1].1,
+            PerpAsset {
+                id: 1,
+                sz_decimals: None,
+                max_leverage: None
+            }
+        );
+        assert_eq!(loose[2].1.id, 2);
         assert!(parse_perp_universe(&json!({})).is_empty());
 
         // Pairs are keyed by their index field, which the venue's asset id
@@ -4975,9 +5029,15 @@ mod tests {
         });
         let spots = parse_spot_universe(&spot);
         assert_eq!(spots.len(), 2);
-        assert_eq!(spots[&0], ("PURR/USDC".to_owned(), 0));
-        assert_eq!(spots[&2], ("@2".to_owned(), 2));
+        assert_eq!(spots[&0], ("PURR/USDC".to_owned(), Some(0)));
+        assert_eq!(spots[&2], ("@2".to_owned(), Some(2)));
         assert!(!spots.contains_key(&1));
+        // A pair whose base token is not listed has no precision to check.
+        let orphan = parse_spot_universe(&json!({
+            "tokens": [],
+            "universe": [{"name": "@9", "index": 9, "tokens": [9, 0]}]
+        }));
+        assert_eq!(orphan[&9], ("@9".to_owned(), None));
     }
 
     #[test]
@@ -5200,6 +5260,60 @@ mod tests {
             Ok(())
         );
         assert!(crate::host::test_http_requests().is_empty());
+    }
+
+    /// Metadata this Petal cannot read leaves that asset to the venue and
+    /// leaves every other asset where it is: a nameless entry does not shift
+    /// its neighbours, an unreadable szDecimals is not taken for zero, and a
+    /// ceiling of zero is not a ceiling.
+    #[test]
+    fn unreadable_metadata_for_one_asset_leaves_it_and_only_it_to_the_venue() {
+        crate::host::test_reset();
+        let meta = json!({"universe": [
+            {"name": "SOL", "szDecimals": 2, "maxLeverage": 20},
+            {"szDecimals": 4, "maxLeverage": 25},
+            {"name": "ATOM", "szDecimals": "5", "maxLeverage": 0},
+            {"name": "BTC", "szDecimals": 5, "maxLeverage": 40}
+        ]});
+        crate::host::test_http_respond(r#""type":"meta""#, 200, meta.to_string().as_bytes());
+        let n = Network::Testnet;
+        // BTC is still asset 3 with five size decimals, not ETH's four.
+        assert_eq!(
+            venue_preflight(n, &order(vec![resting(3, "40000", "0.00001")])),
+            Ok(())
+        );
+        assert!(
+            refusal(venue_preflight(
+                n,
+                &order(vec![resting(3, "40000", "0.000001")])
+            ))
+            .contains("BTC (asset 3) allows at most 5")
+        );
+        // The nameless asset is checked under a stand-in name.
+        assert!(
+            refusal(venue_preflight(
+                n,
+                &order(vec![resting(1, "3000", "0.00001")])
+            ))
+            .contains("asset 1 (asset 1) allows at most 4")
+        );
+        // ATOM's precision cannot be read, so its leg is the venue's to judge.
+        assert_eq!(
+            venue_preflight(n, &order(vec![resting(2, "10.123456", "1.123456789")])),
+            Ok(())
+        );
+        // And a ceiling of zero is no ceiling.
+        assert_eq!(
+            venue_preflight(
+                n,
+                &ExchangeAction::UpdateLeverage {
+                    asset: 2,
+                    is_cross: true,
+                    leverage: 50,
+                }
+            ),
+            Ok(())
+        );
     }
 
     #[test]
@@ -5468,6 +5582,33 @@ mod tests {
 
     /// A withdrawal the balance covers passes the check, writes its record
     /// at approval_pending, and goes to the signer.
+    /// The venue reports an empty account as "0.0": a balance of nothing,
+    /// which covers no withdrawal, not a value to stand aside from.
+    #[test]
+    fn an_empty_account_refuses_every_withdrawal_before_the_ceremony() {
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_account_mode("disabled");
+        crate::host::test_http_respond(
+            r#""type":"clearinghouseState""#,
+            200,
+            br#"{"withdrawable":"0.0","marginSummary":{}}"#,
+        );
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let body = format!(r#"{{"amount":"2","destination":"{TEST_OWNER}"}}"#);
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("amount 2 USDC exceeds the account's withdrawable balance of 0.0 USDC")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
+    }
+
     #[test]
     fn a_covered_withdrawal_writes_its_record_and_reaches_the_signer() {
         crate::host::test_reset();
@@ -5638,8 +5779,9 @@ mod tests {
         assert!(refusal.contains("nothing was sent"), "{refusal}");
         // A value this Petal cannot parse is left to the venue.
         assert_eq!(withdrawable_refusal(1, "lots"), None);
-        // An empty account reads "0.0" and covers nothing.
-        for empty in ["0.0", "0"] {
+        // An empty account reads "0.0" and covers nothing; nor does a
+        // negative reading.
+        for empty in ["0.0", "0", "-0.5"] {
             let refusal = withdrawable_refusal(1, empty).unwrap();
             assert!(
                 refusal.contains(&format!("balance of {empty} USDC")),
@@ -5647,6 +5789,9 @@ mod tests {
             );
             assert!(refusal.contains("nothing was sent"), "{refusal}");
         }
+        // Decimals past the sixth do not change the comparison.
+        assert_eq!(withdrawable_refusal(169_469_759, "169.4697599"), None);
+        assert!(withdrawable_refusal(169_469_760, "169.4697599").is_some());
     }
 
     #[test]

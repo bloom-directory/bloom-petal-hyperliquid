@@ -200,7 +200,12 @@ than `szDecimals` decimals, or a price with more than `6 - szDecimals` decimals
 `expiresAfter` at or before now is refused on every owner write route and on
 a session write's first implicit-nonce reservation. A spot pair is looked up
 by its `index` field in `spotMeta`, which is what `10000 + index` means on the
-venue; that is not the pair's position in the array, which has gaps. HIP-3
+venue; that is not the pair's position in the array, which has gaps. A
+venue value this Petal cannot read is left to the venue, never replaced: a
+`szDecimals` that is not a whole number, a spot pair whose base token is not
+listed, or a `maxLeverage` of zero leaves that one asset unchecked, and a
+universe entry without a name keeps its position so the assets after it are
+still read as their own. HIP-3
 perps and outcome markets have their deployer's own metadata and are left to
 the venue. When the metadata cannot be read the write refuses, saying nothing
 was sent. These checks run once per body, before its first send: a retry of a
