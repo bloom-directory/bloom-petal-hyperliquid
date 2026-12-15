@@ -2051,9 +2051,10 @@ fn validate_withdraw_request(req: &Withdraw) -> Result<(u64, Address), DispatchR
 
 /// The refusal for a withdrawal the account cannot cover, from the
 /// `withdrawable` field of its clearinghouse state. A value this Petal cannot
-/// parse is left to the venue rather than refused.
+/// parse is left to the venue rather than refused; "0.0", the venue's empty
+/// account, parses as a balance of nothing and refuses every amount.
 fn withdrawable_refusal(amount_micros: u64, withdrawable: &str) -> Option<String> {
-    let available = protocol::usdc_amount_micros(withdrawable).ok()?;
+    let available = protocol::usdc_balance_micros(withdrawable).ok()?;
     (amount_micros > available).then(|| {
         format!(
             "amount {} USDC exceeds the account's withdrawable balance of {withdrawable} USDC (users/<account>/clearinghouse.json withdrawable); nothing was sent",
@@ -5637,6 +5638,15 @@ mod tests {
         assert!(refusal.contains("nothing was sent"), "{refusal}");
         // A value this Petal cannot parse is left to the venue.
         assert_eq!(withdrawable_refusal(1, "lots"), None);
+        // An empty account reads "0.0" and covers nothing.
+        for empty in ["0.0", "0"] {
+            let refusal = withdrawable_refusal(1, empty).unwrap();
+            assert!(
+                refusal.contains(&format!("balance of {empty} USDC")),
+                "{refusal}"
+            );
+            assert!(refusal.contains("nothing was sent"), "{refusal}");
+        }
     }
 
     #[test]

@@ -1013,7 +1013,19 @@ pub fn exchange_payload(
     Ok(v)
 }
 
+/// A USDC amount the caller means to move, in micros; zero is refused.
 pub fn usdc_amount_micros(raw: &str) -> Result<u64, String> {
+    let micros = usdc_balance_micros(raw)?;
+    if micros == 0 {
+        return Err("amount must be greater than zero".into());
+    }
+    Ok(micros)
+}
+
+/// A USDC balance as the venue reports it, in micros. Zero is a balance:
+/// Hyperliquid reports an empty account as "0.0", and a check that could
+/// not read that would let a withdrawal from nothing reach its ceremony.
+pub fn usdc_balance_micros(raw: &str) -> Result<u64, String> {
     if raw.is_empty()
         || raw.len() > 40
         || raw.starts_with('-')
@@ -1046,9 +1058,6 @@ pub fn usdc_amount_micros(raw: &str) -> Result<u64, String> {
             padded.parse::<u64>().ok().and_then(|f| x.checked_add(f))
         })
         .ok_or_else(|| "amount is too large".to_string())?;
-    if micros == 0 {
-        return Err("amount must be greater than zero".into());
-    }
     Ok(micros)
 }
 
@@ -1077,6 +1086,20 @@ pub fn validate_exchange_response(value: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use k256::ecdsa::SigningKey;
+
+    /// The venue's "0.0" is a balance of nothing, not an unparseable value;
+    /// only an amount to move must be above zero.
+    #[test]
+    fn a_zero_balance_parses_while_a_zero_amount_is_refused() {
+        for zero in ["0", "0.0", "0.000000"] {
+            assert_eq!(usdc_balance_micros(zero), Ok(0), "{zero}");
+            assert!(usdc_amount_micros(zero).is_err(), "{zero}");
+        }
+        assert_eq!(usdc_balance_micros("169.469759"), Ok(169_469_759));
+        assert_eq!(usdc_amount_micros("169.469759"), Ok(169_469_759));
+        assert!(usdc_balance_micros("-1").is_err());
+        assert!(usdc_balance_micros("1e3").is_err());
+    }
 
     #[test]
     fn a_batch_may_not_reuse_a_client_order_id() {
