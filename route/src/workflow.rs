@@ -1557,8 +1557,8 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
         Err(e) => return e,
     };
     if completed || sent {
-        match live_account_abstraction(n, &user_hex) {
-            Ok(live) if live == abstraction => {
+        match live_account_mode(n, &user_hex) {
+            Ok(Some(live)) if live == abstraction => {
                 if !completed
                     && let Some(key) = pending_nonce_key.as_deref()
                     && let Err(e) = save_pending(key, nonce, true)
@@ -2093,7 +2093,11 @@ fn preflight_withdrawable(
     let Some(owner) = cached_owner_address(w) else {
         return Ok(());
     };
-    if !account_mode_is_standard(n, &owner)? {
+    if live_account_mode(n, &owner)
+        .map_err(unverified_account_mode)?
+        .as_deref()
+        != Some("disabled")
+    {
         return Ok(());
     }
     let state = http_json(
@@ -2109,19 +2113,6 @@ fn preflight_withdrawable(
         Some(reason) => Err(invalid(reason)),
         None => Ok(()),
     }
-}
-
-/// Whether the account's mode reads `disabled`. An answer that is not a
-/// string is a reading this Petal does not know, not a failed read, and
-/// counts as any other unknown mode: the venue judges the withdrawal.
-fn account_mode_is_standard(n: Network, account: &str) -> Result<bool, DispatchResponse> {
-    let mode = http_json(
-        n,
-        "/info",
-        json!({"type": "userAbstraction", "user": account}),
-    )
-    .map_err(unverified_account_mode)?;
-    Ok(mode.as_str() == Some("disabled"))
 }
 
 fn withdraw_record_prefix(n: Network, w: &str) -> String {
@@ -4082,15 +4073,21 @@ fn unverified_builder_order_cap(e: DispatchResponse) -> DispatchResponse {
     ))
 }
 
-fn live_account_abstraction(n: Network, account: &str) -> Result<String, DispatchResponse> {
-    http_json(
+/// The account's mode as the venue answers it: `disabled` (standard),
+/// `unifiedAccount`, `portfolioMargin`, `default` for an account that never
+/// set one, `dexAbstraction`, or a value this Petal has not met. `None` is an
+/// answer that is not a string at all: a reading this Petal cannot place,
+/// not a failed read, so every caller treats it as a mode it does not know
+/// and leaves the venue to judge, rather than refusing a venue that merely
+/// changed its answer's shape.
+fn live_account_mode(n: Network, account: &str) -> Result<Option<String>, DispatchResponse> {
+    Ok(http_json(
         n,
         "/info",
         json!({"type": "userAbstraction", "user": account}),
     )?
     .as_str()
-    .map(str::to_owned)
-    .ok_or_else(|| backend("Hyperliquid returned a non-string userAbstraction response"))
+    .map(str::to_owned))
 }
 
 /// Why `action` cannot be sent while the account is in `mode`, if it cannot.
@@ -4116,7 +4113,7 @@ fn account_mode_refusal(mode: &str, action: &str) -> Option<String> {
     })
 }
 
-/// Says that the transfer was not sent and that nothing changed.
+/// Says that the write was not sent and that nothing changed.
 fn unverified_account_mode(e: DispatchResponse) -> DispatchResponse {
     let cause = cap_check_cause(&e);
     backend(format!(
@@ -4162,7 +4159,9 @@ fn ensure_account_mode_allows(n: Network, w: &str, action: &str) -> Result<(), D
     let Some(owner) = cached_owner_address(w) else {
         return Ok(());
     };
-    let mode = live_account_abstraction(n, &owner).map_err(unverified_account_mode)?;
+    let Some(mode) = live_account_mode(n, &owner).map_err(unverified_account_mode)? else {
+        return Ok(());
+    };
     match account_mode_refusal(&mode, action) {
         Some(reason) => Err(invalid(reason)),
         None => Ok(()),
@@ -7032,6 +7031,59 @@ mod tests {
             expires_after: None,
         };
         assert_eq!(validate_owner_target(&vault_without_builder), Ok(()));
+    }
+
+    /// A transfer's mode check and the withdrawable preflight read the same
+    /// answer and place it the same way: unified account mode refuses the
+    /// transfer, an answer that is not a string is a mode this Petal does
+    /// not know and goes to the venue, and a mode that cannot be read
+    /// refuses saying nothing was sent.
+    #[test]
+    fn a_transfer_places_an_unknown_mode_answer_like_the_withdrawable_check() {
+        let body = format!(r#"{{"amount":"1","destination":"{TEST_OWNER}"}}"#);
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_account_mode("unifiedAccount");
+        let response = usd_send(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("unified account mode")),
+            "{response:?}"
+        );
+        crate::host::test_reset();
+        teach_owner("main");
+        crate::host::test_http_respond(
+            r#""type":"userAbstraction""#,
+            200,
+            br#"{"abstraction":"unifiedAccount"}"#,
+        );
+        let response = usd_send(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert_reached_signer(&response);
+        assert_eq!(crate::host::test_http_requests().len(), 1);
+        crate::host::test_reset();
+        teach_owner("main");
+        crate::host::test_http_fail(r#""type":"userAbstraction""#, "timed out");
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let response = usd_send(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -4, message } if message.starts_with("could not check the account's mode") && message.contains("timed out")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
     }
 
     #[test]

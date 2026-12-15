@@ -7,7 +7,7 @@ All paths are under `petals/hyperliquid/`. Use `mainnet` (or `testnet`), wallet 
 - `mainnet/users/<0xAddress>/clearinghouse.json` — perp margin, withdrawable USDC, and open positions (`<0xAddress>` is `wallets/<w>/<i>/address.evm`).
 - `mainnet/asset_contexts/<COIN>.json` — one-read lookup returning `asset_id` (`a`), `meta` (`szDecimals`, `maxLeverage`), and live `context` (`markPx`, `midPx`). Prefer this over dumping the full `perp_meta.json`.
 - `mainnet/users/<0xAddress>/open_orders.json`, `fills.json`, `spot_state.json`.
-- `mainnet/users/<0xAddress>/abstraction.json` — the account's mode (`unifiedAccount`, `disabled`, `portfolioMargin`, or `default` for an account that never set one); see section 6 before any USDC transfer.
+- `mainnet/users/<0xAddress>/abstraction.json` — the account's mode (`unifiedAccount`, `disabled`, `portfolioMargin`, `dexAbstraction`, or `default` for an account that never set one); see section 6 before any USDC transfer.
 - `mainnet/users/<0xAddress>/max_builder_fee/<0xBuilder>.json` — the builder fee cap this account has approved; `referral.json` — accrued builder rewards.
 
 ## 2. Set leverage (optional, before ordering)
