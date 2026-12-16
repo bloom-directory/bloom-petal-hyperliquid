@@ -315,7 +315,7 @@ fn load_secret_json<T: for<'de> Deserialize<'de>>(
 }
 fn http_raw(net: Network, path: &str, body: Value) -> Result<(u16, Vec<u8>), DispatchResponse> {
     let b = serde_json::to_vec(&body).map_err(|e| backend(e.to_string()))?;
-    let response = petal::sdk::http_fetch(
+    let response = crate::host::http_fetch(
         &HttpRequest {
             method: "POST".into(),
             url: format!("{}{path}", net.url()),
@@ -540,6 +540,21 @@ fn nonce_was_sent(key: Option<&str>) -> Result<bool, DispatchResponse> {
     }
     Ok(load_json::<PendingNonce>(key.to_owned())?
         .is_some_and(|record| record.submitted != Some(false)))
+}
+
+/// Whether the body under `key` still awaits the checks that precede its
+/// ceremony: nothing has been sent under its nonce and no ceremony is live
+/// for it. The writes that collect an owner's signature repeat the body,
+/// and running the checks again on them would refuse what the owner is
+/// approving, without being able to release the nonce the ceremony holds.
+fn awaiting_first_check(key: Option<&str>) -> Result<bool, DispatchResponse> {
+    if nonce_was_sent(key)? {
+        return Ok(false);
+    }
+    let Some(key) = key else {
+        return Ok(true);
+    };
+    Ok(load_json::<PendingNonce>(key.to_owned())?.is_none_or(|record| record.action_id.is_none()))
 }
 
 /// Forget a nonce record, so the next `owner_nonce` for the same body
@@ -803,21 +818,34 @@ pub fn owner_action_write(
             Err(e) => return invalid(e),
         };
     // A retry of an order that was already sent resends it on the same
-    // nonce, which Hyperliquid executes at most once. The cap checks below
-    // are preflight for a first send only: run on a resend they would refuse
+    // nonce, which Hyperliquid executes at most once. The checks below are
+    // preflight for a first send only: run on a resend they would refuse
     // with "nothing was sent" or "approve first" after something may have
     // been sent, and an agent acting on that could place the order again
-    // with a new `c`, opening a duplicate position.
-    let sent = match nonce_was_sent(pending_nonce_key.as_deref()) {
-        Ok(sent) => sent,
+    // with a new `c`, opening a duplicate position. Nor do they run on the
+    // writes that collect a live ceremony's signature, whose refusal could
+    // not release the nonce the ceremony holds.
+    let first_check = match awaiting_first_check(pending_nonce_key.as_deref()) {
+        Ok(first) => first,
         Err(e) => return e,
     };
-    let check_builder_cap = req.action.carries_builder() && !sent;
+    if first_check {
+        if let Err(e) = protocol::validate_expires_after(req.expires_after, crate::host::now_ms()) {
+            return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), invalid(e));
+        }
+        if let Err(e) = venue_preflight(n, &req.action) {
+            return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
+        }
+    }
     // Refuse an unapproved builder before the ceremony whenever the owner
     // address is already known from an earlier signature, so the owner is
-    // not asked for a passkey tap the venue would then make pointless. The
-    // authoritative check on the recovered signer still runs below.
-    if check_builder_cap
+    // not asked for a passkey tap the venue would then make pointless. Once
+    // per body, like the checks above; the authoritative check on the
+    // recovered signer below runs on every first send, the write that
+    // collects a live ceremony's signature included, and only a resend of
+    // a sent nonce skips it.
+    if req.action.carries_builder()
+        && first_check
         && let Some(owner_address) = cached_owner_address(&w)
         && let Err(e) = ensure_builder_fee_is_approved(n, &owner_address, &req.action)
     {
@@ -843,7 +871,12 @@ pub fn owner_action_write(
         Ok(address) => address,
         Err(e) => return e,
     };
-    if check_builder_cap
+    let sent = match nonce_was_sent(pending_nonce_key.as_deref()) {
+        Ok(sent) => sent,
+        Err(e) => return e,
+    };
+    if req.action.carries_builder()
+        && !sent
         && let Err(e) = ensure_builder_fee_is_approved(n, &owner_address, &req.action)
     {
         return e;
@@ -1281,6 +1314,9 @@ pub fn usd_send(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
         Ok(x) => x,
         Err(e) => return invalid(e),
     };
+    if dest == Address::ZERO {
+        return invalid("destination must be a non-zero account address");
+    }
     let (nonce, pending_nonce_key, completed) =
         match owner_nonce(n, &w, "send_asset.json", body, req.nonce) {
             Ok(x) => x,
@@ -1521,8 +1557,8 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
         Err(e) => return e,
     };
     if completed || sent {
-        match live_account_abstraction(n, &user_hex) {
-            Ok(live) if live == abstraction => {
+        match live_account_mode(n, &user_hex) {
+            Ok(Some(live)) if live == abstraction => {
                 if !completed
                     && let Some(key) = pending_nonce_key.as_deref()
                     && let Err(e) = save_pending(key, nonce, true)
@@ -1531,7 +1567,15 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
                 }
                 return ok_write();
             }
-            Ok(_) => {
+            Ok(None) => {
+                let e = backend("Hyperliquid returned a non-string userAbstraction response");
+                return if completed {
+                    unverified_account_mode(e)
+                } else {
+                    unconfirmed_account_mode(e)
+                };
+            }
+            Ok(Some(_)) => {
                 if req.nonce.is_some() {
                     return contradicted_explicit_nonce(nonce, "mode");
                 }
@@ -2013,6 +2057,90 @@ fn validate_withdraw_request(req: &Withdraw) -> Result<(u64, Address), DispatchR
     Ok((amount_micros, destination))
 }
 
+/// The refusal for a withdrawal the account cannot cover, from the
+/// `withdrawable` field of its clearinghouse state. A value this Petal cannot
+/// parse is left to the venue rather than refused; "0.0", the venue's empty
+/// account, parses as a balance of nothing and refuses every amount, a
+/// negative reading covers nothing either, and decimals past the sixth are
+/// dropped, since the amount has at most six and the comparison is the same.
+fn withdrawable_refusal(amount_micros: u64, withdrawable: &str, owner: &str) -> Option<String> {
+    let available = venue_balance_micros(withdrawable)?;
+    (amount_micros > available).then(|| {
+        format!(
+            "amount {} USDC exceeds the withdrawable balance of {withdrawable} USDC that Hyperliquid reports for {owner} (users/<account>/clearinghouse.json withdrawable), the address an earlier signature through this Petal taught; nothing was sent. If this wallet has since been recreated with another key, any other owner-signed write teaches the new address first",
+            micros_decimal(amount_micros)
+        )
+    })
+}
+
+/// A USDC balance as the venue reports it, in micros, or `None` for a value
+/// this Petal cannot read. A negative balance is nothing to draw on, and a
+/// seventh decimal and beyond cannot change whether a six-decimal amount
+/// exceeds it.
+fn venue_balance_micros(raw: &str) -> Option<u64> {
+    if raw.starts_with('-') {
+        return Some(0);
+    }
+    let truncated = match raw.split_once('.') {
+        Some((whole, fraction)) if fraction.len() > 6 => format!("{whole}.{}", &fraction[..6]),
+        _ => raw.to_owned(),
+    };
+    protocol::usdc_balance_micros(&truncated).ok()
+}
+
+fn unverified_withdrawable(e: DispatchResponse) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "could not read the account's withdrawable balance from Hyperliquid, so nothing was sent; this is safe to retry: {cause}"
+    ))
+}
+
+/// Refuses, before the ceremony and before the durable operation record is
+/// written, a withdrawal above the account's withdrawable balance. Like the
+/// mode check, it needs the account address an owner signature has taught
+/// this Petal, and runs once: not on a resend, and not on the writes that
+/// collect a live ceremony's signature, whose refusal could strand the
+/// record at approval_pending. Only an account whose mode reads `disabled`,
+/// Hyperliquid's standard mode, is checked: in unified account or portfolio
+/// margin mode the perp clearinghouse state is not the account's balance,
+/// and a reading this Petal does not know, `default` included, may mean
+/// either, so every other reading leaves the withdrawal to the venue. A mode
+/// that cannot be read refuses, saying nothing was sent, like the transfers'
+/// mode check.
+fn preflight_withdrawable(
+    n: Network,
+    w: &str,
+    pending_nonce_key: Option<&str>,
+    amount_micros: u64,
+) -> Result<(), DispatchResponse> {
+    if !awaiting_first_check(pending_nonce_key)? {
+        return Ok(());
+    }
+    let Some(owner) = cached_owner_address(w) else {
+        return Ok(());
+    };
+    if live_account_mode(n, &owner)
+        .map_err(unverified_account_mode)?
+        .as_deref()
+        != Some("disabled")
+    {
+        return Ok(());
+    }
+    let state = http_json(
+        n,
+        "/info",
+        json!({"type": "clearinghouseState", "user": owner}),
+    )
+    .map_err(unverified_withdrawable)?;
+    let Some(withdrawable) = state.get("withdrawable").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    match withdrawable_refusal(amount_micros, withdrawable, &owner) {
+        Some(reason) => Err(invalid(reason)),
+        None => Ok(()),
+    }
+}
+
 fn withdraw_record_prefix(n: Network, w: &str) -> String {
     state_key(&[
         "exchange",
@@ -2264,6 +2392,22 @@ pub fn withdraw(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> DispatchRespon
     };
     if completed {
         return ok_write();
+    }
+    if let Err(e) = preflight_withdrawable(n, &w, pending_nonce_key.as_deref(), amount_micros) {
+        // An earlier attempt may have written the record and then failed
+        // before its ceremony; the nonce is released below, so a record left
+        // under it would sit at approval_pending for good. It is as unsent
+        // as the nonce the release is about to drop.
+        if record
+            .as_ref()
+            .is_some_and(|existing| existing.status == "approval_pending")
+        {
+            match crate::host::store_del(&op_key) {
+                Ok(()) | Err(SdkError::Host(HostStatus::NotFound)) => {}
+                Err(e) => return backend(e.message()),
+            }
+        }
+        return refused_before_ceremony(n, &w, pending_nonce_key.as_deref(), e);
     }
     match save_json_new(op_key.clone(), &intent, false) {
         Ok(()) => {}
@@ -3095,6 +3239,17 @@ fn session_submit(
         }
         return ok_write();
     }
+    // A stale deadline is refused before a nonce is reserved for it. A body
+    // that already has one is a retry, which the venue settles; an explicit
+    // nonce leaves no record, so a retry under it cannot be told from a
+    // first attempt, and the venue settles that too. A session stages no
+    // ceremony, so what the check saves here is only a round trip.
+    if explicit_nonce.is_none()
+        && stored_nonce.is_none()
+        && let Err(e) = protocol::validate_expires_after(expires, crate::host::now_ms())
+    {
+        return invalid(e);
+    }
     if let Err(e) = verify_live_session_leverage(n, s, &action) {
         return e;
     }
@@ -3350,35 +3505,207 @@ fn value_string(v: &Value) -> Option<String> {
         .map(str::to_owned)
         .or_else(|| v.as_f64().map(|x| format!("{x}")))
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PerpAsset {
     id: u32,
-    sz_decimals: u32,
+    /// `None` when the venue's value is not a whole number this Petal can
+    /// read: the leg's precision is then the venue's to judge, never checked
+    /// against a substitute.
+    sz_decimals: Option<u32>,
+    /// The asset's own leverage ceiling; `validate` only bounds the
+    /// venue-wide `1..=50`. `None` when absent, zero or unreadable, and the
+    /// venue then judges the leverage.
+    max_leverage: Option<u32>,
+}
+/// The perp universe of a `meta` response in index order: an order leg's `a`
+/// and `updateLeverage`'s `asset` index this list, so every entry keeps its
+/// position, and one without a readable name keeps it under `None` rather
+/// than shifting every asset after it onto its neighbour's metadata.
+fn parse_perp_universe(v: &Value) -> Result<Vec<(Option<String>, PerpAsset)>, String> {
+    let Some(universe) = v.get("universe").and_then(Value::as_array) else {
+        return Err("Hyperliquid's meta response has no universe array".into());
+    };
+    Ok(universe
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let field = |key: &str| {
+                item.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+            };
+            (
+                item.get("name").and_then(Value::as_str).map(str::to_owned),
+                PerpAsset {
+                    id: i as u32,
+                    sz_decimals: field("szDecimals"),
+                    max_leverage: field("maxLeverage").filter(|ceiling| *ceiling > 0),
+                },
+            )
+        })
+        .collect())
+}
+fn perp_universe(n: Network) -> Result<Vec<(Option<String>, PerpAsset)>, DispatchResponse> {
+    parse_perp_universe(&http_json(n, "/info", json!({"type":"meta"}))?).map_err(backend)
+}
+/// The spot universe of a `spotMeta` response keyed by each pair's `index`
+/// field: a spot leg's `a` is `SPOT_ASSET_ID_OFFSET` plus that index, which
+/// is not the pair's position in the array (the list has gaps, and most
+/// pairs sit at another position). Each entry is the pair's name and its
+/// base token's `szDecimals`, `None` when the token is not listed or its
+/// value is not a whole number this Petal can read: the venue then judges
+/// the leg's precision.
+fn parse_spot_universe(
+    v: &Value,
+) -> Result<std::collections::BTreeMap<u32, (String, Option<u32>)>, String> {
+    let tokens = v
+        .get("tokens")
+        .and_then(Value::as_array)
+        .map(|tokens| {
+            tokens
+                .iter()
+                .filter_map(|token| {
+                    let index = token.get("index").and_then(Value::as_u64)?;
+                    let sz_decimals = token
+                        .get("szDecimals")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok());
+                    Some((index, sz_decimals))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let Some(universe) = v.get("universe").and_then(Value::as_array) else {
+        return Err("Hyperliquid's spotMeta response has no universe array".into());
+    };
+    Ok(universe
+        .iter()
+        .filter_map(|pair| {
+            let name = pair.get("name").and_then(Value::as_str)?;
+            let index = pair
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())?;
+            let base = pair
+                .get("tokens")
+                .and_then(Value::as_array)
+                .and_then(|pair_tokens| pair_tokens.first())
+                .and_then(Value::as_u64)?;
+            Some((
+                index,
+                (name.to_owned(), tokens.get(&base).copied().flatten()),
+            ))
+        })
+        .collect())
+}
+fn spot_universe(
+    n: Network,
+) -> Result<std::collections::BTreeMap<u32, (String, Option<u32>)>, DispatchResponse> {
+    parse_spot_universe(&http_json(n, "/info", json!({"type":"spotMeta"}))?).map_err(backend)
 }
 fn asset_metadata(
     n: Network,
 ) -> Result<std::collections::BTreeMap<String, PerpAsset>, DispatchResponse> {
-    let v = http_json(n, "/info", json!({"type":"meta"}))?;
-    let mut out = std::collections::BTreeMap::new();
-    if let Some(universe) = v.get("universe").and_then(Value::as_array) {
-        for (i, item) in universe.iter().enumerate() {
-            if let Some(name) = item.get("name").and_then(Value::as_str) {
-                let sz_decimals = item
-                    .get("szDecimals")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .unwrap_or(0);
-                out.insert(
-                    name.to_owned(),
-                    PerpAsset {
-                        id: i as u32,
-                        sz_decimals,
-                    },
-                );
+    Ok(perp_universe(n)?
+        .into_iter()
+        .filter_map(|(name, asset)| Some((name?, asset)))
+        .collect())
+}
+
+/// Says that the action was not sent, which the transport error cannot say
+/// for itself.
+fn unverified_asset_metadata(e: DispatchResponse) -> DispatchResponse {
+    let cause = cap_check_cause(&e);
+    backend(format!(
+        "could not read Hyperliquid's asset metadata to check this action against it, so nothing was sent; this is safe to retry: {cause}"
+    ))
+}
+
+/// Refuses, before any ceremony, an action the venue would reject against
+/// its asset metadata: an unknown asset id, a size or price with more
+/// decimals than the asset allows, or leverage above the asset's ceiling.
+/// Only core perps (`meta`) and spot pairs (`spotMeta`) are checked; a
+/// HIP-3 perp or outcome market has its deployer's own metadata, and the
+/// venue judges it, as it judges a leg whose `szDecimals` or ceiling this
+/// Petal could not read. Runs once per body, before its first send.
+fn venue_preflight(n: Network, action: &ExchangeAction) -> Result<(), DispatchResponse> {
+    match action {
+        ExchangeAction::Order { orders, .. } => {
+            let perps = if orders
+                .iter()
+                .any(|leg| protocol::is_core_perp_asset(leg.asset))
+            {
+                perp_universe(n).map_err(unverified_asset_metadata)?
+            } else {
+                Vec::new()
+            };
+            let spots = if orders.iter().any(|leg| protocol::is_spot_asset(leg.asset)) {
+                spot_universe(n).map_err(unverified_asset_metadata)?
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            for leg in orders {
+                let precision = if protocol::is_core_perp_asset(leg.asset) {
+                    let Some((name, asset)) = perps.get(leg.asset as usize) else {
+                        return Err(invalid(format!(
+                            "asset {} is not in {}/perp_meta.json's universe of {} perps; a spot pair is {} plus its index field in spot_meta.json",
+                            leg.asset,
+                            n.dir(),
+                            perps.len(),
+                            protocol::SPOT_ASSET_ID_OFFSET
+                        )));
+                    };
+                    let Some(sz_decimals) = asset.sz_decimals else {
+                        continue;
+                    };
+                    let name = name
+                        .clone()
+                        .unwrap_or_else(|| format!("asset {}", leg.asset));
+                    protocol::AssetPrecision::perp(name, sz_decimals as usize)
+                } else if protocol::is_spot_asset(leg.asset) {
+                    let index = leg.asset - protocol::SPOT_ASSET_ID_OFFSET;
+                    let Some((name, sz_decimals)) = spots.get(&index) else {
+                        return Err(invalid(format!(
+                            "asset {} is not {} plus the index of any pair in {}/spot_meta.json; the index is each pair's index field, not its position, and {} pairs are listed",
+                            leg.asset,
+                            protocol::SPOT_ASSET_ID_OFFSET,
+                            n.dir(),
+                            spots.len()
+                        )));
+                    };
+                    let Some(sz_decimals) = *sz_decimals else {
+                        continue;
+                    };
+                    protocol::AssetPrecision::spot(name.as_str(), sz_decimals as usize)
+                } else {
+                    continue;
+                };
+                protocol::check_leg_precision(leg, &precision).map_err(invalid)?;
             }
+            Ok(())
         }
+        ExchangeAction::UpdateLeverage {
+            asset, leverage, ..
+        } => {
+            if !protocol::is_core_perp_asset(*asset) {
+                return Ok(());
+            }
+            let perps = perp_universe(n).map_err(unverified_asset_metadata)?;
+            let Some((name, meta)) = perps.get(*asset as usize) else {
+                return Err(invalid(format!(
+                    "asset {asset} is not in {}/perp_meta.json's universe of {} perps",
+                    n.dir(),
+                    perps.len()
+                )));
+            };
+            let Some(ceiling) = meta.max_leverage else {
+                return Ok(());
+            };
+            let name = name.clone().unwrap_or_else(|| format!("asset {asset}"));
+            protocol::check_leverage_bound(*leverage, *asset, &name, ceiling).map_err(invalid)
+        }
+        _ => Ok(()),
     }
-    Ok(out)
 }
 fn asset_ids(n: Network) -> Result<std::collections::BTreeMap<String, u32>, DispatchResponse> {
     asset_metadata(n).map(|assets| {
@@ -3539,7 +3866,7 @@ fn session_close_all(
             let Some(mid) = mids.get(coin).and_then(value_string) else {
                 continue;
             };
-            let price = match close_price(&mid, buy, asset.sz_decimals) {
+            let price = match close_price(&mid, buy, asset.sz_decimals.unwrap_or(0)) {
                 Ok(v) => v,
                 Err(e) => return invalid(e),
             };
@@ -3787,15 +4114,22 @@ fn unverified_builder_order_cap(e: DispatchResponse) -> DispatchResponse {
     ))
 }
 
-fn live_account_abstraction(n: Network, account: &str) -> Result<String, DispatchResponse> {
-    http_json(
+/// The account's mode as the venue answers it: `disabled` (standard),
+/// `unifiedAccount`, `portfolioMargin`, `default` for an account that never
+/// set one, `dexAbstraction`, or a value this Petal has not met. `None` is an
+/// answer that is not a string at all: a reading this Petal cannot place,
+/// so a check that would refuse on it leaves the venue to judge instead,
+/// rather than refusing a venue that merely changed its answer's shape,
+/// while a resume that would act on it (discarding a sent nonce) treats it
+/// as a reading not made.
+fn live_account_mode(n: Network, account: &str) -> Result<Option<String>, DispatchResponse> {
+    Ok(http_json(
         n,
         "/info",
         json!({"type": "userAbstraction", "user": account}),
     )?
     .as_str()
-    .map(str::to_owned)
-    .ok_or_else(|| backend("Hyperliquid returned a non-string userAbstraction response"))
+    .map(str::to_owned))
 }
 
 /// Why `action` cannot be sent while the account is in `mode`, if it cannot.
@@ -3821,7 +4155,7 @@ fn account_mode_refusal(mode: &str, action: &str) -> Option<String> {
     })
 }
 
-/// Says that the transfer was not sent and that nothing changed.
+/// Says that the write was not sent and that nothing changed.
 fn unverified_account_mode(e: DispatchResponse) -> DispatchResponse {
     let cause = cap_check_cause(&e);
     backend(format!(
@@ -3853,7 +4187,7 @@ fn preflight_account_mode(
     pending_nonce_key: Option<&str>,
     action: &str,
 ) -> Result<(), DispatchResponse> {
-    if nonce_was_sent(pending_nonce_key)? {
+    if !awaiting_first_check(pending_nonce_key)? {
         return Ok(());
     }
     ensure_account_mode_allows(n, w, action)
@@ -3867,7 +4201,9 @@ fn ensure_account_mode_allows(n: Network, w: &str, action: &str) -> Result<(), D
     let Some(owner) = cached_owner_address(w) else {
         return Ok(());
     };
-    let mode = live_account_abstraction(n, &owner).map_err(unverified_account_mode)?;
+    let Some(mode) = live_account_mode(n, &owner).map_err(unverified_account_mode)? else {
+        return Ok(());
+    };
     match account_mode_refusal(&mode, action) {
         Some(reason) => Err(invalid(reason)),
         None => Ok(()),
@@ -4643,20 +4979,872 @@ mod tests {
     }
 
     #[test]
-    fn oversized_owner_batch_is_rejected_before_any_host_call() {
+    fn perp_universe_parses_by_position_and_spot_by_index_field() {
+        let meta = json!({"universe": [
+            {"name": "SOL", "szDecimals": 2, "maxLeverage": 20},
+            {"name": "ETH", "szDecimals": 4, "maxLeverage": 25},
+            {"name": "BTC", "szDecimals": 5, "maxLeverage": 40, "onlyIsolated": false}
+        ]});
+        let perps = parse_perp_universe(&meta).unwrap();
+        assert_eq!(perps.len(), 3);
+        assert_eq!(perps[2].0.as_deref(), Some("BTC"));
+        assert_eq!(
+            perps[2].1,
+            PerpAsset {
+                id: 2,
+                sz_decimals: Some(5),
+                max_leverage: Some(40)
+            }
+        );
+        // A perp without maxLeverage, or with a ceiling of zero, leaves its
+        // leverage to the venue; a value that is not a whole number leaves
+        // its precision there too; a nameless entry keeps its position.
+        let loose = parse_perp_universe(&json!({"universe": [
+            {"name": "X", "szDecimals": 1},
+            {"szDecimals": "5", "maxLeverage": 0},
+            {"name": "Z", "szDecimals": 2, "maxLeverage": 10}
+        ]}))
+        .unwrap();
+        assert_eq!(loose[0].1.max_leverage, None);
+        assert_eq!(loose[1].0, None);
+        assert_eq!(
+            loose[1].1,
+            PerpAsset {
+                id: 1,
+                sz_decimals: None,
+                max_leverage: None
+            }
+        );
+        assert_eq!(loose[2].1.id, 2);
+        // A response without a universe is not metadata at all.
+        assert!(parse_perp_universe(&json!({})).is_err());
+        assert!(parse_spot_universe(&json!({"tokens": []})).is_err());
+
+        // Pairs are keyed by their index field, which the venue's asset id
+        // uses; position 1 here is index 2, and index 1 is a gap.
+        let spot = json!({
+            "tokens": [
+                {"name": "USDC", "index": 0, "szDecimals": 8},
+                {"name": "PURR", "index": 1, "szDecimals": 0},
+                {"name": "HFUN", "index": 3, "szDecimals": 2}
+            ],
+            "universe": [
+                {"name": "PURR/USDC", "tokens": [1, 0], "index": 0},
+                {"name": "@2", "tokens": [3, 0], "index": 2}
+            ]
+        });
+        let spots = parse_spot_universe(&spot).unwrap();
+        assert_eq!(spots.len(), 2);
+        assert_eq!(spots[&0], ("PURR/USDC".to_owned(), Some(0)));
+        assert_eq!(spots[&2], ("@2".to_owned(), Some(2)));
+        assert!(!spots.contains_key(&1));
+        // A pair whose base token is not listed has no precision to check.
+        let orphan = parse_spot_universe(&json!({
+            "tokens": [],
+            "universe": [{"name": "@9", "index": 9, "tokens": [9, 0]}]
+        }))
+        .unwrap();
+        assert_eq!(orphan[&9], ("@9".to_owned(), None));
+    }
+
+    #[test]
+    fn a_body_is_checked_once_before_its_ceremony() {
+        crate::host::test_reset();
+        let key = "testnet/w/0/pending/abc".to_owned();
+        assert!(awaiting_first_check(None).unwrap());
+        assert!(awaiting_first_check(Some(&key)).unwrap());
+        let mut record = PendingNonce {
+            nonce: 7,
+            expires_ms: 1_700_000_300_000,
+            action_id: None,
+            completed: false,
+            submitted: Some(false),
+        };
+        save_json(key.clone(), &record, false).unwrap();
+        assert!(awaiting_first_check(Some(&key)).unwrap());
+        // A live ceremony for the body: the owner is approving what was
+        // already checked, and the writes collecting the signature pass.
+        record.action_id = Some("ceremony".into());
+        save_json(key.clone(), &record, false).unwrap();
+        assert!(!awaiting_first_check(Some(&key)).unwrap());
+        // A nonce that reached the venue is never re-checked either.
+        record.action_id = None;
+        record.submitted = Some(true);
+        save_json(key.clone(), &record, false).unwrap();
+        assert!(!awaiting_first_check(Some(&key)).unwrap());
+    }
+
+    /// The test context carries no trusted route id, so every write that
+    /// gets as far as the signer is refused there, after every check that
+    /// precedes a ceremony. That refusal is the marker that a path passed
+    /// them all.
+    fn assert_reached_signer(response: &DispatchResponse) {
+        assert!(
+            matches!(response, DispatchResponse::Error { code: -2, message } if message.contains("trusted Petal route id is unavailable")),
+            "{response:?}"
+        );
+    }
+
+    fn test_ctx() -> Ctx {
         struct Route;
         impl petal::RouteIdentity for Route {
             const PATH: &'static str = "test";
             const CANONICAL_PATH: &'static str = "test";
             const PARAMS: &'static [(&'static str, usize)] = &[];
         }
-        let ctx = Ctx::bind::<Route>(petal::RawCtx {
+        Ctx::bind::<Route>(petal::RawCtx {
             petal_root: String::new(),
             package_hash: String::new(),
             path: String::new(),
             params: vec![],
             actor: None,
-        });
+        })
+    }
+
+    /// Testnet `meta` and `spotMeta`, captured 2026-12-10 and trimmed. The
+    /// spot universe keeps pairs whose `index` differs from their position
+    /// (position 4 is `@5`; `@1358` sits at position 8) and the gap at 4.
+    fn serve_testnet_metadata() {
+        crate::host::test_http_respond(
+            r#""type":"meta""#,
+            200,
+            include_bytes!("../tests/fixtures/hyperliquid-meta.testnet.json"),
+        );
+        crate::host::test_http_respond(
+            r#""type":"spotMeta""#,
+            200,
+            include_bytes!("../tests/fixtures/hyperliquid-spot-meta.testnet.json"),
+        );
+    }
+
+    fn resting(asset: u32, price: &str, size: &str) -> protocol::OrderWire {
+        protocol::OrderWire {
+            asset,
+            is_buy: true,
+            price: price.into(),
+            size: size.into(),
+            reduce_only: false,
+            order_type: protocol::OrderTypeWire {
+                limit: Some(protocol::LimitOrderType {
+                    tif: protocol::TimeInForce::Alo,
+                }),
+                trigger: None,
+            },
+            cloid: None,
+        }
+    }
+
+    fn order(legs: Vec<protocol::OrderWire>) -> ExchangeAction {
+        ExchangeAction::Order {
+            orders: legs,
+            grouping: protocol::Grouping::Na,
+            builder: None,
+        }
+    }
+
+    fn refusal(result: Result<(), DispatchResponse>) -> String {
+        match result {
+            Err(DispatchResponse::Error { message, .. }) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn venue_preflight_checks_legs_against_the_captured_metadata() {
+        crate::host::test_reset();
+        serve_testnet_metadata();
+        let n = Network::Testnet;
+        // BTC is perp 3 with szDecimals 5: one price decimal, five size decimals.
+        assert_eq!(
+            venue_preflight(n, &order(vec![resting(3, "40000.5", "0.00003")])),
+            Ok(())
+        );
+        assert!(
+            refusal(venue_preflight(
+                n,
+                &order(vec![resting(3, "40000", "0.000001")])
+            ))
+            .contains("size 0.000001 has 6 decimals; BTC (asset 3) allows at most 5")
+        );
+        assert!(
+            refusal(venue_preflight(
+                n,
+                &order(vec![resting(3, "4800.12", "0.001")])
+            ))
+            .contains("price 4800.12 has 2 decimals; BTC (asset 3) allows at most 1")
+        );
+        let unknown = refusal(venue_preflight(n, &order(vec![resting(9999, "1", "1")])));
+        assert!(
+            unknown.contains("asset 9999 is not in testnet/perp_meta.json's universe of 5 perps"),
+            "{unknown}"
+        );
+
+        // Spot pairs resolve by their index field, not their position: 10005 is
+        // `@5` (szDecimals 1) at position 4, 10007 is `@7` (szDecimals 2) at
+        // position 6, and 11358 is `@1358` at position 8.
+        assert_eq!(
+            venue_preflight(n, &order(vec![resting(10007, "0.5", "1.11")])),
+            Ok(())
+        );
+        assert!(
+            refusal(venue_preflight(
+                n,
+                &order(vec![resting(10005, "0.5", "1.11")])
+            ))
+            .contains("size 1.11 has 2 decimals; @5 (asset 10005) allows at most 1")
+        );
+        assert_eq!(
+            venue_preflight(n, &order(vec![resting(11358, "0.000001", "1")])),
+            Ok(())
+        );
+        assert!(
+            refusal(venue_preflight(
+                n,
+                &order(vec![resting(11358, "0.0000001", "1")])
+            ))
+            .contains("@1358 (asset 11358) allows at most 6 (szDecimals 2)")
+        );
+        let gap = refusal(venue_preflight(n, &order(vec![resting(10004, "1", "1")])));
+        assert!(
+            gap.contains("asset 10004 is not 10000 plus the index of any pair"),
+            "{gap}"
+        );
+        assert!(gap.contains("not its position"), "{gap}");
+
+        // A perp-only batch reads meta alone; a mixed batch reads both.
+        crate::host::test_reset();
+        serve_testnet_metadata();
+        venue_preflight(n, &order(vec![resting(3, "40000", "0.001")])).unwrap();
+        assert_eq!(crate::host::test_http_requests().len(), 1);
+        venue_preflight(
+            n,
+            &order(vec![
+                resting(3, "40000", "0.001"),
+                resting(10007, "0.5", "1"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(crate::host::test_http_requests().len(), 3);
+    }
+
+    #[test]
+    fn hip3_and_outcome_legs_are_left_to_the_venue_without_a_reading() {
+        crate::host::test_reset();
+        // Nothing is served: any reading would fail the preflight.
+        let n = Network::Testnet;
+        assert_eq!(
+            venue_preflight(
+                n,
+                &order(vec![resting(110_000, "1.23456789", "0.123456789")])
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            venue_preflight(n, &order(vec![resting(100_000_010, "1", "1")])),
+            Ok(())
+        );
+        assert_eq!(
+            venue_preflight(
+                n,
+                &ExchangeAction::UpdateLeverage {
+                    asset: 110_000,
+                    is_cross: true,
+                    leverage: 50,
+                }
+            ),
+            Ok(())
+        );
+        assert!(crate::host::test_http_requests().is_empty());
+        // Cancels carry no leg or leverage and need no reading either.
+        assert_eq!(
+            venue_preflight(
+                n,
+                &ExchangeAction::Cancel {
+                    cancels: vec![protocol::CancelWire { asset: 3, oid: 1 }],
+                    fast: None,
+                }
+            ),
+            Ok(())
+        );
+        assert!(crate::host::test_http_requests().is_empty());
+    }
+
+    /// Metadata this Petal cannot read leaves that asset to the venue and
+    /// leaves every other asset where it is: a nameless entry does not shift
+    /// its neighbours, an unreadable szDecimals is not taken for zero, and a
+    /// ceiling of zero is not a ceiling.
+    #[test]
+    fn unreadable_metadata_for_one_asset_leaves_it_and_only_it_to_the_venue() {
+        crate::host::test_reset();
+        let meta = json!({"universe": [
+            {"name": "SOL", "szDecimals": 2, "maxLeverage": 20},
+            {"szDecimals": 4, "maxLeverage": 25},
+            {"name": "ATOM", "szDecimals": "5", "maxLeverage": 0},
+            {"name": "BTC", "szDecimals": 5, "maxLeverage": 40}
+        ]});
+        crate::host::test_http_respond(r#""type":"meta""#, 200, meta.to_string().as_bytes());
+        let n = Network::Testnet;
+        // BTC is still asset 3 with five size decimals, not ETH's four.
+        assert_eq!(
+            venue_preflight(n, &order(vec![resting(3, "40000", "0.00001")])),
+            Ok(())
+        );
+        assert!(
+            refusal(venue_preflight(
+                n,
+                &order(vec![resting(3, "40000", "0.000001")])
+            ))
+            .contains("BTC (asset 3) allows at most 5")
+        );
+        // The nameless asset is checked under a stand-in name.
+        assert!(
+            refusal(venue_preflight(
+                n,
+                &order(vec![resting(1, "3000", "0.00001")])
+            ))
+            .contains("asset 1 (asset 1) allows at most 4")
+        );
+        // ATOM's precision cannot be read, so its leg is the venue's to judge.
+        assert_eq!(
+            venue_preflight(n, &order(vec![resting(2, "10.123456", "1.123456789")])),
+            Ok(())
+        );
+        // And a ceiling of zero is no ceiling.
+        assert_eq!(
+            venue_preflight(
+                n,
+                &ExchangeAction::UpdateLeverage {
+                    asset: 2,
+                    is_cross: true,
+                    leverage: 50,
+                }
+            ),
+            Ok(())
+        );
+        // A 200 without a universe is unreadable metadata, not an empty one.
+        crate::host::test_reset();
+        crate::host::test_http_respond(r#""type":"meta""#, 200, b"{}");
+        let unreadable = venue_preflight(n, &order(vec![resting(3, "40000", "0.001")]));
+        assert!(
+            matches!(&unreadable, Err(DispatchResponse::Error { code: -4, message }) if message.contains("could not read Hyperliquid's asset metadata") && message.contains("no universe array")),
+            "{unreadable:?}"
+        );
+    }
+
+    #[test]
+    fn venue_preflight_bounds_leverage_by_the_captured_asset() {
+        crate::host::test_reset();
+        serve_testnet_metadata();
+        let n = Network::Testnet;
+        let leverage = |leverage| ExchangeAction::UpdateLeverage {
+            asset: 3,
+            is_cross: true,
+            leverage,
+        };
+        assert_eq!(venue_preflight(n, &leverage(40)), Ok(()));
+        assert!(refusal(venue_preflight(n, &leverage(45))).contains(
+            "leverage 45 exceeds BTC's maxLeverage of 40 (asset 3, from perp_meta.json)"
+        ));
+        let unknown = refusal(venue_preflight(
+            n,
+            &ExchangeAction::UpdateLeverage {
+                asset: 9999,
+                is_cross: true,
+                leverage: 1,
+            },
+        ));
+        assert!(
+            unknown.contains("asset 9999 is not in testnet/perp_meta.json's universe"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn unreadable_metadata_refuses_saying_nothing_was_sent() {
+        crate::host::test_reset();
+        crate::host::test_http_fail(r#""type":"meta""#, "connection reset by peer");
+        let result = venue_preflight(Network::Testnet, &order(vec![resting(3, "40000", "0.001")]));
+        match result {
+            Err(DispatchResponse::Error { code, message }) => {
+                assert_eq!(code, -4);
+                assert!(
+                    message.starts_with("could not read Hyperliquid's asset metadata"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("nothing was sent; this is safe to retry"),
+                    "{message}"
+                );
+                assert!(message.contains("connection reset by peer"), "{message}");
+            }
+            other => panic!("expected a backend refusal, got {other:?}"),
+        }
+        // A non-2xx status is unreadable too.
+        crate::host::test_reset();
+        crate::host::test_http_respond(r#""type":"spotMeta""#, 503, br#"{"error":"busy"}"#);
+        let result = venue_preflight(Network::Testnet, &order(vec![resting(10007, "0.5", "1")]));
+        assert!(refusal(result).contains("Hyperliquid API status 503"));
+    }
+
+    /// The owner write path refuses a leg the metadata rules out before any
+    /// signature, and releases the nonce it had reserved, so the store is
+    /// exactly as it was.
+    #[test]
+    fn a_bad_leg_is_refused_before_the_ceremony_and_its_nonce_released() {
+        crate::host::test_reset();
+        serve_testnet_metadata();
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let req = SignSubmit {
+            action: order(vec![resting(3, "40000", "0.000001")]),
+            nonce: None,
+            vault_address: None,
+            expires_after: None,
+        };
+        let response = owner_action_write(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            "order",
+            b"{}",
+            req,
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("BTC (asset 3) allows at most 5")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
+    }
+
+    /// Once a ceremony is live for a body, the writes that collect its
+    /// signature are not checked again: they make no reading and go straight
+    /// to the signer, even with a leg the metadata would refuse and a stale
+    /// deadline.
+    #[test]
+    fn a_live_ceremony_is_collected_without_another_reading() {
+        crate::host::test_reset();
+        let body = b"{\"live\":true}";
+        let key = owner_nonce_key(Network::Testnet, "main", "order", body);
+        save_json(
+            key,
+            &PendingNonce {
+                nonce: 1_700_000_000_123,
+                expires_ms: u64::MAX,
+                action_id: Some("ceremony".into()),
+                completed: false,
+                submitted: Some(false),
+            },
+            false,
+        )
+        .unwrap();
+        let req = SignSubmit {
+            action: order(vec![resting(3, "40000", "0.000001")]),
+            nonce: None,
+            vault_address: None,
+            expires_after: Some(1),
+        };
+        let response = owner_action_write(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            "order",
+            body,
+            req,
+        );
+        assert_reached_signer(&response);
+        assert!(crate::host::test_http_requests().is_empty());
+    }
+
+    const TEST_OWNER: &str = "0x48aa5c2f0a2a7d1e9b3c4d5e6f708192a3b4c512";
+
+    fn btc_builder_order() -> ExchangeAction {
+        serde_json::from_value(json!({
+            "type": "order",
+            "orders": [{"a": 3, "b": true, "p": "40000", "s": "0.001", "r": false, "t": {"limit": {"tif": "Gtc"}}}],
+            "grouping": "na",
+            "builder": {"b": TEST_OWNER, "f": 10}
+        }))
+        .unwrap()
+    }
+
+    /// The builder-cap precheck runs once per body, before the ceremony, and
+    /// not again on the write that collects the signature; that write goes
+    /// to the signer, after which the authoritative check on the recovered
+    /// address runs (not reachable here: signing is not faked).
+    #[test]
+    fn the_builder_cap_precheck_runs_once_before_the_ceremony() {
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_testnet_metadata();
+        crate::host::test_http_respond(r#""type":"maxBuilderFee""#, 200, b"0");
+        let body = b"{\"builder\":true}";
+        let request = || SignSubmit {
+            action: btc_builder_order(),
+            nonce: None,
+            vault_address: None,
+            expires_after: None,
+        };
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let response = owner_action_write(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            "builder_order",
+            body,
+            request(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { message, .. } if message.contains("not yet approved")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
+        // With the cap approved the first write passes the precheck and
+        // reaches the signer after reading meta and the cap.
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_testnet_metadata();
+        crate::host::test_http_respond(r#""type":"maxBuilderFee""#, 200, b"10");
+        let response = owner_action_write(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            "builder_order",
+            body,
+            request(),
+        );
+        assert_reached_signer(&response);
+        assert_eq!(crate::host::test_http_requests().len(), 2);
+        // Collecting a live ceremony's signature reads nothing, even with the
+        // cap since revoked: the check after the signature is the venue's
+        // and this Petal's last word, not a precheck that cannot release.
+        crate::host::test_reset();
+        teach_owner("main");
+        crate::host::test_http_respond(r#""type":"maxBuilderFee""#, 200, b"0");
+        save_json(
+            owner_nonce_key(Network::Testnet, "main", "builder_order", body),
+            &PendingNonce {
+                nonce: 1_700_000_000_123,
+                expires_ms: u64::MAX,
+                action_id: Some("ceremony".into()),
+                completed: false,
+                submitted: Some(false),
+            },
+            false,
+        )
+        .unwrap();
+        let response = owner_action_write(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            "builder_order",
+            body,
+            request(),
+        );
+        assert_reached_signer(&response);
+        assert!(crate::host::test_http_requests().is_empty());
+    }
+
+    fn teach_owner(w: &str) {
+        save_json(owner_address_key(w), &TEST_OWNER, false).unwrap();
+    }
+
+    fn serve_account_mode(mode: &str) {
+        crate::host::test_http_respond(
+            r#""type":"userAbstraction""#,
+            200,
+            format!("\"{mode}\"").as_bytes(),
+        );
+    }
+
+    /// With the account known, a withdrawal above `withdrawable` is refused
+    /// before its record exists and before any signature; the nonce is
+    /// released.
+    #[test]
+    fn an_oversize_withdrawal_leaves_no_record_behind() {
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_account_mode("disabled");
+        crate::host::test_http_respond(
+            r#""type":"clearinghouseState""#,
+            200,
+            br#"{"withdrawable":"169.469759","marginSummary":{}}"#,
+        );
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let body = format!(r#"{{"amount":"99999","destination":"{TEST_OWNER}"}}"#);
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("amount 99999 USDC exceeds the withdrawable balance of 169.469759 USDC")),
+            "{response:?}"
+        );
+        assert!(
+            crate::host::store_list(&withdraw_record_prefix(Network::Testnet, "main"), MAX_BODY)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
+        let requests = crate::host::test_http_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|(_, body)| String::from_utf8_lossy(body).contains(TEST_OWNER))
+        );
+    }
+
+    /// A withdrawal the balance covers passes the check, writes its record
+    /// at approval_pending, and goes to the signer.
+    /// The venue reports an empty account as "0.0": a balance of nothing,
+    /// which covers no withdrawal, not a value to stand aside from.
+    #[test]
+    fn an_empty_account_refuses_every_withdrawal_before_the_ceremony() {
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_account_mode("disabled");
+        crate::host::test_http_respond(
+            r#""type":"clearinghouseState""#,
+            200,
+            br#"{"withdrawable":"0.0","marginSummary":{}}"#,
+        );
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let body = format!(r#"{{"amount":"2","destination":"{TEST_OWNER}"}}"#);
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("amount 2 USDC exceeds the withdrawable balance of 0.0 USDC")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
+    }
+
+    #[test]
+    fn a_covered_withdrawal_writes_its_record_and_reaches_the_signer() {
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_account_mode("disabled");
+        crate::host::test_http_respond(
+            r#""type":"clearinghouseState""#,
+            200,
+            br#"{"withdrawable":"169.469759"}"#,
+        );
+        let body = format!(r#"{{"amount":"2","destination":"{TEST_OWNER}"}}"#);
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert_reached_signer(&response);
+        let records =
+            crate::host::store_list(&withdraw_record_prefix(Network::Testnet, "main"), MAX_BODY)
+                .unwrap();
+        assert_eq!(records.len(), 1);
+        let record: WithdrawOperation = load_json(records[0].clone()).unwrap().unwrap();
+        assert_eq!(record.status, "approval_pending");
+    }
+
+    /// A record written by an attempt that failed before its ceremony does
+    /// not outlive the nonce a later refusal releases.
+    #[test]
+    fn a_refused_retry_takes_its_earlier_record_with_it() {
+        crate::host::test_reset();
+        let body = format!(r#"{{"amount":"99999","destination":"{TEST_OWNER}"}}"#);
+        // First attempt: no address is known, so nothing is read; the record
+        // is written and the attempt dies at the signer.
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert_reached_signer(&response);
+        let prefix = withdraw_record_prefix(Network::Testnet, "main");
+        assert_eq!(crate::host::store_list(&prefix, MAX_BODY).unwrap().len(), 1);
+        // The owner signs elsewhere meanwhile, and the balance is short.
+        teach_owner("main");
+        serve_account_mode("disabled");
+        crate::host::test_http_respond(
+            r#""type":"clearinghouseState""#,
+            200,
+            br#"{"withdrawable":"169.469759"}"#,
+        );
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("exceeds the withdrawable balance")),
+            "{response:?}"
+        );
+        assert!(
+            crate::host::store_list(&prefix, MAX_BODY)
+                .unwrap()
+                .is_empty()
+        );
+        let left = crate::host::store_list("", MAX_BODY).unwrap();
+        assert_eq!(left, vec![owner_address_key("main")], "{left:?}");
+    }
+
+    /// The perp clearinghouse balance is the account's only in standard mode;
+    /// a unified or portfolio-margin account, one whose reading this Petal
+    /// does not know (`default` included) and one whose answer is not even a
+    /// string are all left to the venue, with no balance read. A mode that
+    /// cannot be read refuses before anything is sent.
+    #[test]
+    fn only_a_standard_mode_account_has_its_withdrawable_checked() {
+        let unknown_shape = br#"{"abstraction":"disabled"}"#;
+        for mode in [
+            "\"unifiedAccount\"",
+            "\"portfolioMargin\"",
+            "\"default\"",
+            "\"dexAbstraction\"",
+            "\"someFutureMode\"",
+            std::str::from_utf8(unknown_shape).unwrap(),
+        ] {
+            crate::host::test_reset();
+            teach_owner("main");
+            crate::host::test_http_respond(r#""type":"userAbstraction""#, 200, mode.as_bytes());
+            crate::host::test_http_fail(r#""type":"clearinghouseState""#, "must not be read");
+            let body = format!(r#"{{"amount":"99999","destination":"{TEST_OWNER}"}}"#);
+            let response = withdraw(
+                &test_ctx(),
+                Network::Testnet,
+                "main".into(),
+                body.as_bytes(),
+            );
+            assert_reached_signer(&response);
+            let requests = crate::host::test_http_requests();
+            assert_eq!(requests.len(), 1, "{mode}: {requests:?}");
+            assert!(String::from_utf8_lossy(&requests[0].1).contains("userAbstraction"));
+            let records = crate::host::store_list(
+                &withdraw_record_prefix(Network::Testnet, "main"),
+                MAX_BODY,
+            )
+            .unwrap();
+            assert_eq!(records.len(), 1, "{mode}");
+        }
+        crate::host::test_reset();
+        teach_owner("main");
+        crate::host::test_http_fail(r#""type":"userAbstraction""#, "timed out");
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let body = format!(r#"{{"amount":"2","destination":"{TEST_OWNER}"}}"#);
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -4, message } if message.starts_with("could not check the account's mode") && message.contains("timed out")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
+    }
+
+    /// Without the account address nothing can be read, so the write goes
+    /// to the venue's own check after the ceremony, as the help text says;
+    /// an unreadable balance refuses saying nothing was sent.
+    #[test]
+    fn withdrawable_is_read_only_when_the_account_is_known() {
+        crate::host::test_reset();
+        let body = format!(r#"{{"amount":"99999","destination":"{TEST_OWNER}"}}"#);
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert_reached_signer(&response);
+        assert!(crate::host::test_http_requests().is_empty());
+
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_account_mode("disabled");
+        crate::host::test_http_fail(r#""type":"clearinghouseState""#, "timed out");
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let response = withdraw(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -4, message } if message.starts_with("could not read the account's withdrawable balance") && message.contains("timed out")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
+    }
+
+    #[test]
+    fn withdrawals_above_the_withdrawable_balance_are_refused() {
+        let withdrawable_refusal =
+            |amount, balance| withdrawable_refusal(amount, balance, TEST_OWNER);
+        assert_eq!(withdrawable_refusal(2_000_000, "169.425561"), None);
+        assert_eq!(withdrawable_refusal(169_425_561, "169.425561"), None);
+        let refusal = withdrawable_refusal(99_999_000_000, "169.425561").unwrap();
+        assert!(refusal.contains(TEST_OWNER), "{refusal}");
+        assert!(refusal.contains("owner-signed write teaches"), "{refusal}");
+        assert!(refusal.contains("amount 99999 USDC exceeds"), "{refusal}");
+        assert!(refusal.contains("169.425561 USDC"), "{refusal}");
+        assert!(refusal.contains("nothing was sent"), "{refusal}");
+        // A value this Petal cannot parse is left to the venue.
+        assert_eq!(withdrawable_refusal(1, "lots"), None);
+        // An empty account reads "0.0" and covers nothing; nor does a
+        // negative reading.
+        for empty in ["0.0", "0", "-0.5"] {
+            let refusal = withdrawable_refusal(1, empty).unwrap();
+            assert!(
+                refusal.contains(&format!("balance of {empty} USDC")),
+                "{refusal}"
+            );
+            assert!(refusal.contains("nothing was sent"), "{refusal}");
+        }
+        // Decimals past the sixth do not change the comparison.
+        assert_eq!(withdrawable_refusal(169_469_759, "169.4697599"), None);
+        assert!(withdrawable_refusal(169_469_760, "169.4697599").is_some());
+    }
+
+    #[test]
+    fn usd_send_to_the_zero_address_is_refused_before_any_host_call() {
+        let ctx = test_ctx();
+        let body = br#"{"amount":"1","destination":"0x0000000000000000000000000000000000000000"}"#;
+        let response = usd_send(&ctx, Network::Testnet, "main".into(), body);
+        assert!(
+            matches!(response, DispatchResponse::Error { code: -3, message } if message.contains("non-zero account address"))
+        );
+    }
+
+    #[test]
+    fn stale_expiry_is_refused_before_the_ceremony() {
+        let ctx = test_ctx();
+        let req = SignSubmit {
+            action: ExchangeAction::Cancel {
+                cancels: vec![protocol::CancelWire { asset: 0, oid: 42 }],
+                fast: None,
+            },
+            nonce: None,
+            vault_address: None,
+            expires_after: Some(1_000),
+        };
+        let response =
+            owner_action_write(&ctx, Network::Testnet, "main".into(), "cancel", b"{}", req);
+        assert!(
+            matches!(response, DispatchResponse::Error { code: -3, message } if message.contains("expiresAfter 1000 is not after"))
+        );
+    }
+
+    #[test]
+    fn oversized_owner_batch_is_rejected_before_any_host_call() {
+        let ctx = test_ctx();
         let req = SignSubmit {
             action: ExchangeAction::Cancel {
                 cancels: vec![protocol::CancelWire { asset: 0, oid: 42 }; 126],
@@ -5981,6 +7169,59 @@ mod tests {
             expires_after: None,
         };
         assert_eq!(validate_owner_target(&vault_without_builder), Ok(()));
+    }
+
+    /// A transfer's mode check and the withdrawable preflight read the same
+    /// answer and place it the same way: unified account mode refuses the
+    /// transfer, an answer that is not a string is a mode this Petal does
+    /// not know and goes to the venue, and a mode that cannot be read
+    /// refuses saying nothing was sent.
+    #[test]
+    fn a_transfer_places_an_unknown_mode_answer_like_the_withdrawable_check() {
+        let body = format!(r#"{{"amount":"1","destination":"{TEST_OWNER}"}}"#);
+        crate::host::test_reset();
+        teach_owner("main");
+        serve_account_mode("unifiedAccount");
+        let response = usd_send(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("unified account mode")),
+            "{response:?}"
+        );
+        crate::host::test_reset();
+        teach_owner("main");
+        crate::host::test_http_respond(
+            r#""type":"userAbstraction""#,
+            200,
+            br#"{"abstraction":"unifiedAccount"}"#,
+        );
+        let response = usd_send(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert_reached_signer(&response);
+        assert_eq!(crate::host::test_http_requests().len(), 1);
+        crate::host::test_reset();
+        teach_owner("main");
+        crate::host::test_http_fail(r#""type":"userAbstraction""#, "timed out");
+        let before = crate::host::store_list("", MAX_BODY).unwrap();
+        let response = usd_send(
+            &test_ctx(),
+            Network::Testnet,
+            "main".into(),
+            body.as_bytes(),
+        );
+        assert!(
+            matches!(&response, DispatchResponse::Error { code: -4, message } if message.starts_with("could not check the account's mode") && message.contains("timed out")),
+            "{response:?}"
+        );
+        assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
     }
 
     #[test]

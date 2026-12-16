@@ -16,9 +16,9 @@ petal::route_file!(
             Err(response) => return response,
         };
         // The venue answers a bare string: "default" for an account that
-        // never set a mode, else "disabled", "unifiedAccount" or
-        // "portfolioMargin"; exchange/<wallet>/<index>/set_abstraction.json
-        // changes it.
+        // never set a mode, else "disabled", "unifiedAccount",
+        // "portfolioMargin" or "dexAbstraction";
+        // exchange/<wallet>/<index>/set_abstraction.json changes it.
         crate::http_read_json(
             network,
             "/info",

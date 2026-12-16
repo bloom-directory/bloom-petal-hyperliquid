@@ -1,0 +1,147 @@
+{
+ "tokens": [
+  {
+   "name": "USDC",
+   "szDecimals": 8,
+   "index": 0,
+   "tokenId": "0xeb62eee3685fc4c43992febcd9e75443"
+  },
+  {
+   "name": "PURR",
+   "szDecimals": 0,
+   "index": 1,
+   "tokenId": "0xc4bf3f870c0e9465323c0b6ed28096c2"
+  },
+  {
+   "name": "TEST",
+   "szDecimals": 1,
+   "index": 2,
+   "tokenId": "0x98b101daf4ff26697646131261c100bf"
+  },
+  {
+   "name": "JPL ",
+   "szDecimals": 3,
+   "index": 3,
+   "tokenId": "0x68046c075c2c34873fd465c76804ef90"
+  },
+  {
+   "name": "BREAD",
+   "szDecimals": 1,
+   "index": 4,
+   "tokenId": "0x88dd6a0b7c51fb87d26f5a77084122dc"
+  },
+  {
+   "name": "KOGU",
+   "szDecimals": 1,
+   "index": 6,
+   "tokenId": "0x656a0c76e43d33f0f0896e8e64655806"
+  },
+  {
+   "name": "TestPascal1",
+   "szDecimals": 2,
+   "index": 7,
+   "tokenId": "0x4d075fbfca3fb616510d61297d93d5c3"
+  },
+  {
+   "name": "KORILA",
+   "szDecimals": 1,
+   "index": 8,
+   "tokenId": "0x89df0655765cce6adf29c58bb8fa4168"
+  },
+  {
+   "name": "werfqwer",
+   "szDecimals": 2,
+   "index": 9,
+   "tokenId": "0x477dc99013a3ba5275b301df4e620140"
+  },
+  {
+   "name": "HARR",
+   "szDecimals": 2,
+   "index": 1465,
+   "tokenId": "0xcad0cd8014cedb62424e8a639be45f41"
+  }
+ ],
+ "universe": [
+  {
+   "tokens": [
+    1,
+    0
+   ],
+   "name": "PURR/USDC",
+   "index": 0,
+   "isCanonical": true
+  },
+  {
+   "tokens": [
+    2,
+    0
+   ],
+   "name": "@1",
+   "index": 1,
+   "isCanonical": false
+  },
+  {
+   "tokens": [
+    3,
+    0
+   ],
+   "name": "@2",
+   "index": 2,
+   "isCanonical": false
+  },
+  {
+   "tokens": [
+    4,
+    0
+   ],
+   "name": "@3",
+   "index": 3,
+   "isCanonical": false
+  },
+  {
+   "tokens": [
+    6,
+    0
+   ],
+   "name": "@5",
+   "index": 5,
+   "isCanonical": false
+  },
+  {
+   "tokens": [
+    7,
+    0
+   ],
+   "name": "@6",
+   "index": 6,
+   "isCanonical": false
+  },
+  {
+   "tokens": [
+    9,
+    0
+   ],
+   "name": "@7",
+   "index": 7,
+   "isCanonical": false
+  },
+  {
+   "tokens": [
+    8,
+    0
+   ],
+   "name": "@8",
+   "index": 8,
+   "isCanonical": false
+  },
+  {
+   "tokens": [
+    1465,
+    0
+   ],
+   "name": "@1358",
+   "index": 1358,
+   "isCanonical": false
+  }
+ ]
+}
