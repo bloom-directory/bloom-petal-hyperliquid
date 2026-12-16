@@ -1567,7 +1567,15 @@ pub fn set_abstraction(ctx: &Ctx, n: Network, w: String, body: &[u8]) -> Dispatc
                 }
                 return ok_write();
             }
-            Ok(_) => {
+            Ok(None) => {
+                let e = backend("Hyperliquid returned a non-string userAbstraction response");
+                return if completed {
+                    unverified_account_mode(e)
+                } else {
+                    unconfirmed_account_mode(e)
+                };
+            }
+            Ok(Some(_)) => {
                 if req.nonce.is_some() {
                     return contradicted_explicit_nonce(nonce, "mode");
                 }
@@ -2055,11 +2063,11 @@ fn validate_withdraw_request(req: &Withdraw) -> Result<(u64, Address), DispatchR
 /// account, parses as a balance of nothing and refuses every amount, a
 /// negative reading covers nothing either, and decimals past the sixth are
 /// dropped, since the amount has at most six and the comparison is the same.
-fn withdrawable_refusal(amount_micros: u64, withdrawable: &str) -> Option<String> {
+fn withdrawable_refusal(amount_micros: u64, withdrawable: &str, owner: &str) -> Option<String> {
     let available = venue_balance_micros(withdrawable)?;
     (amount_micros > available).then(|| {
         format!(
-            "amount {} USDC exceeds the account's withdrawable balance of {withdrawable} USDC (users/<account>/clearinghouse.json withdrawable); nothing was sent",
+            "amount {} USDC exceeds the withdrawable balance of {withdrawable} USDC that Hyperliquid reports for {owner} (users/<account>/clearinghouse.json withdrawable), the address an earlier signature through this Petal taught; nothing was sent. If this wallet has since been recreated with another key, any other owner-signed write teaches the new address first",
             micros_decimal(amount_micros)
         )
     })
@@ -2127,7 +2135,7 @@ fn preflight_withdrawable(
     let Some(withdrawable) = state.get("withdrawable").and_then(Value::as_str) else {
         return Ok(());
     };
-    match withdrawable_refusal(amount_micros, withdrawable) {
+    match withdrawable_refusal(amount_micros, withdrawable, &owner) {
         Some(reason) => Err(invalid(reason)),
         None => Ok(()),
     }
@@ -3513,11 +3521,11 @@ struct PerpAsset {
 /// and `updateLeverage`'s `asset` index this list, so every entry keeps its
 /// position, and one without a readable name keeps it under `None` rather
 /// than shifting every asset after it onto its neighbour's metadata.
-fn parse_perp_universe(v: &Value) -> Vec<(Option<String>, PerpAsset)> {
+fn parse_perp_universe(v: &Value) -> Result<Vec<(Option<String>, PerpAsset)>, String> {
     let Some(universe) = v.get("universe").and_then(Value::as_array) else {
-        return Vec::new();
+        return Err("Hyperliquid's meta response has no universe array".into());
     };
-    universe
+    Ok(universe
         .iter()
         .enumerate()
         .map(|(i, item)| {
@@ -3535,14 +3543,10 @@ fn parse_perp_universe(v: &Value) -> Vec<(Option<String>, PerpAsset)> {
                 },
             )
         })
-        .collect()
+        .collect())
 }
 fn perp_universe(n: Network) -> Result<Vec<(Option<String>, PerpAsset)>, DispatchResponse> {
-    Ok(parse_perp_universe(&http_json(
-        n,
-        "/info",
-        json!({"type":"meta"}),
-    )?))
+    parse_perp_universe(&http_json(n, "/info", json!({"type":"meta"}))?).map_err(backend)
 }
 /// The spot universe of a `spotMeta` response keyed by each pair's `index`
 /// field: a spot leg's `a` is `SPOT_ASSET_ID_OFFSET` plus that index, which
@@ -3551,7 +3555,9 @@ fn perp_universe(n: Network) -> Result<Vec<(Option<String>, PerpAsset)>, Dispatc
 /// base token's `szDecimals`, `None` when the token is not listed or its
 /// value is not a whole number this Petal can read: the venue then judges
 /// the leg's precision.
-fn parse_spot_universe(v: &Value) -> std::collections::BTreeMap<u32, (String, Option<u32>)> {
+fn parse_spot_universe(
+    v: &Value,
+) -> Result<std::collections::BTreeMap<u32, (String, Option<u32>)>, String> {
     let tokens = v
         .get("tokens")
         .and_then(Value::as_array)
@@ -3570,9 +3576,9 @@ fn parse_spot_universe(v: &Value) -> std::collections::BTreeMap<u32, (String, Op
         })
         .unwrap_or_default();
     let Some(universe) = v.get("universe").and_then(Value::as_array) else {
-        return std::collections::BTreeMap::new();
+        return Err("Hyperliquid's spotMeta response has no universe array".into());
     };
-    universe
+    Ok(universe
         .iter()
         .filter_map(|pair| {
             let name = pair.get("name").and_then(Value::as_str)?;
@@ -3590,16 +3596,12 @@ fn parse_spot_universe(v: &Value) -> std::collections::BTreeMap<u32, (String, Op
                 (name.to_owned(), tokens.get(&base).copied().flatten()),
             ))
         })
-        .collect()
+        .collect())
 }
 fn spot_universe(
     n: Network,
 ) -> Result<std::collections::BTreeMap<u32, (String, Option<u32>)>, DispatchResponse> {
-    Ok(parse_spot_universe(&http_json(
-        n,
-        "/info",
-        json!({"type":"spotMeta"}),
-    )?))
+    parse_spot_universe(&http_json(n, "/info", json!({"type":"spotMeta"}))?).map_err(backend)
 }
 fn asset_metadata(
     n: Network,
@@ -4116,9 +4118,10 @@ fn unverified_builder_order_cap(e: DispatchResponse) -> DispatchResponse {
 /// `unifiedAccount`, `portfolioMargin`, `default` for an account that never
 /// set one, `dexAbstraction`, or a value this Petal has not met. `None` is an
 /// answer that is not a string at all: a reading this Petal cannot place,
-/// not a failed read, so every caller treats it as a mode it does not know
-/// and leaves the venue to judge, rather than refusing a venue that merely
-/// changed its answer's shape.
+/// so a check that would refuse on it leaves the venue to judge instead,
+/// rather than refusing a venue that merely changed its answer's shape,
+/// while a resume that would act on it (discarding a sent nonce) treats it
+/// as a reading not made.
 fn live_account_mode(n: Network, account: &str) -> Result<Option<String>, DispatchResponse> {
     Ok(http_json(
         n,
@@ -4982,7 +4985,7 @@ mod tests {
             {"name": "ETH", "szDecimals": 4, "maxLeverage": 25},
             {"name": "BTC", "szDecimals": 5, "maxLeverage": 40, "onlyIsolated": false}
         ]});
-        let perps = parse_perp_universe(&meta);
+        let perps = parse_perp_universe(&meta).unwrap();
         assert_eq!(perps.len(), 3);
         assert_eq!(perps[2].0.as_deref(), Some("BTC"));
         assert_eq!(
@@ -5000,7 +5003,8 @@ mod tests {
             {"name": "X", "szDecimals": 1},
             {"szDecimals": "5", "maxLeverage": 0},
             {"name": "Z", "szDecimals": 2, "maxLeverage": 10}
-        ]}));
+        ]}))
+        .unwrap();
         assert_eq!(loose[0].1.max_leverage, None);
         assert_eq!(loose[1].0, None);
         assert_eq!(
@@ -5012,7 +5016,9 @@ mod tests {
             }
         );
         assert_eq!(loose[2].1.id, 2);
-        assert!(parse_perp_universe(&json!({})).is_empty());
+        // A response without a universe is not metadata at all.
+        assert!(parse_perp_universe(&json!({})).is_err());
+        assert!(parse_spot_universe(&json!({"tokens": []})).is_err());
 
         // Pairs are keyed by their index field, which the venue's asset id
         // uses; position 1 here is index 2, and index 1 is a gap.
@@ -5027,7 +5033,7 @@ mod tests {
                 {"name": "@2", "tokens": [3, 0], "index": 2}
             ]
         });
-        let spots = parse_spot_universe(&spot);
+        let spots = parse_spot_universe(&spot).unwrap();
         assert_eq!(spots.len(), 2);
         assert_eq!(spots[&0], ("PURR/USDC".to_owned(), Some(0)));
         assert_eq!(spots[&2], ("@2".to_owned(), Some(2)));
@@ -5036,7 +5042,8 @@ mod tests {
         let orphan = parse_spot_universe(&json!({
             "tokens": [],
             "universe": [{"name": "@9", "index": 9, "tokens": [9, 0]}]
-        }));
+        }))
+        .unwrap();
         assert_eq!(orphan[&9], ("@9".to_owned(), None));
     }
 
@@ -5314,6 +5321,14 @@ mod tests {
             ),
             Ok(())
         );
+        // A 200 without a universe is unreadable metadata, not an empty one.
+        crate::host::test_reset();
+        crate::host::test_http_respond(r#""type":"meta""#, 200, b"{}");
+        let unreadable = venue_preflight(n, &order(vec![resting(3, "40000", "0.001")]));
+        assert!(
+            matches!(&unreadable, Err(DispatchResponse::Error { code: -4, message }) if message.contains("could not read Hyperliquid's asset metadata") && message.contains("no universe array")),
+            "{unreadable:?}"
+        );
     }
 
     #[test]
@@ -5562,7 +5577,7 @@ mod tests {
             body.as_bytes(),
         );
         assert!(
-            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("amount 99999 USDC exceeds the account's withdrawable balance of 169.469759 USDC")),
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("amount 99999 USDC exceeds the withdrawable balance of 169.469759 USDC")),
             "{response:?}"
         );
         assert!(
@@ -5603,7 +5618,7 @@ mod tests {
             body.as_bytes(),
         );
         assert!(
-            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("amount 2 USDC exceeds the account's withdrawable balance of 0.0 USDC")),
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("amount 2 USDC exceeds the withdrawable balance of 0.0 USDC")),
             "{response:?}"
         );
         assert_eq!(crate::host::store_list("", MAX_BODY).unwrap(), before);
@@ -5667,7 +5682,7 @@ mod tests {
             body.as_bytes(),
         );
         assert!(
-            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("exceeds the account's withdrawable balance")),
+            matches!(&response, DispatchResponse::Error { code: -3, message } if message.contains("exceeds the withdrawable balance")),
             "{response:?}"
         );
         assert!(
@@ -5771,9 +5786,13 @@ mod tests {
 
     #[test]
     fn withdrawals_above_the_withdrawable_balance_are_refused() {
+        let withdrawable_refusal =
+            |amount, balance| withdrawable_refusal(amount, balance, TEST_OWNER);
         assert_eq!(withdrawable_refusal(2_000_000, "169.425561"), None);
         assert_eq!(withdrawable_refusal(169_425_561, "169.425561"), None);
         let refusal = withdrawable_refusal(99_999_000_000, "169.425561").unwrap();
+        assert!(refusal.contains(TEST_OWNER), "{refusal}");
+        assert!(refusal.contains("owner-signed write teaches"), "{refusal}");
         assert!(refusal.contains("amount 99999 USDC exceeds"), "{refusal}");
         assert!(refusal.contains("169.425561 USDC"), "{refusal}");
         assert!(refusal.contains("nothing was sent"), "{refusal}");
@@ -5796,19 +5815,7 @@ mod tests {
 
     #[test]
     fn usd_send_to_the_zero_address_is_refused_before_any_host_call() {
-        struct Route;
-        impl petal::RouteIdentity for Route {
-            const PATH: &'static str = "test";
-            const CANONICAL_PATH: &'static str = "test";
-            const PARAMS: &'static [(&'static str, usize)] = &[];
-        }
-        let ctx = Ctx::bind::<Route>(petal::RawCtx {
-            petal_root: String::new(),
-            package_hash: String::new(),
-            path: String::new(),
-            params: vec![],
-            actor: None,
-        });
+        let ctx = test_ctx();
         let body = br#"{"amount":"1","destination":"0x0000000000000000000000000000000000000000"}"#;
         let response = usd_send(&ctx, Network::Testnet, "main".into(), body);
         assert!(
@@ -5818,19 +5825,7 @@ mod tests {
 
     #[test]
     fn stale_expiry_is_refused_before_the_ceremony() {
-        struct Route;
-        impl petal::RouteIdentity for Route {
-            const PATH: &'static str = "test";
-            const CANONICAL_PATH: &'static str = "test";
-            const PARAMS: &'static [(&'static str, usize)] = &[];
-        }
-        let ctx = Ctx::bind::<Route>(petal::RawCtx {
-            petal_root: String::new(),
-            package_hash: String::new(),
-            path: String::new(),
-            params: vec![],
-            actor: None,
-        });
+        let ctx = test_ctx();
         let req = SignSubmit {
             action: ExchangeAction::Cancel {
                 cancels: vec![protocol::CancelWire { asset: 0, oid: 42 }],
@@ -5849,19 +5844,7 @@ mod tests {
 
     #[test]
     fn oversized_owner_batch_is_rejected_before_any_host_call() {
-        struct Route;
-        impl petal::RouteIdentity for Route {
-            const PATH: &'static str = "test";
-            const CANONICAL_PATH: &'static str = "test";
-            const PARAMS: &'static [(&'static str, usize)] = &[];
-        }
-        let ctx = Ctx::bind::<Route>(petal::RawCtx {
-            petal_root: String::new(),
-            package_hash: String::new(),
-            path: String::new(),
-            params: vec![],
-            actor: None,
-        });
+        let ctx = test_ctx();
         let req = SignSubmit {
             action: ExchangeAction::Cancel {
                 cancels: vec![protocol::CancelWire { asset: 0, oid: 42 }; 126],
