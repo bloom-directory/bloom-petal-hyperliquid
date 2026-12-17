@@ -51,17 +51,28 @@ if [[ -e sdk/Cargo.toml || -e xtask/Cargo.toml ]]; then
   failed=1
 fi
 
-petal_rev="$(sed -n 's/^PETAL_REV="\([0-9a-f]\{40\}\)"$/\1/p' scripts/build.sh)"
-if [[ -z "$petal_rev" ]]; then
-  echo "route architecture check: scripts/build.sh must pin a full Petal commit" >&2
+# route/Cargo.toml pins the SDK to a release tag, route/Cargo.lock records the
+# commit that tag names, and release.yml calls the release workflow at that
+# commit.
+sdk_source="$(awk '
+  /^\[\[package\]\]/ { sdk = 0 }
+  $0 == "name = \"bloom-petal-sdk\"" { sdk = 1 }
+  sdk && /^source = / { sub(/^source = "/, ""); sub(/"$/, ""); print; exit }
+' route/Cargo.lock)"
+if [[ ! "$sdk_source" =~ ^git\+https://github\.com/bloom-directory/petal\?tag=(v[0-9]+\.[0-9]+\.[0-9]+)#([0-9a-f]{40})$ ]]; then
+  echo "route architecture check: route/Cargo.lock must pin the Petal SDK to a release tag" >&2
   failed=1
 else
-  for pin_file in route/Cargo.toml petal-build.toml .github/workflows/release.yml; do
-    if ! search_quiet "$petal_rev" "$pin_file"; then
-      echo "route architecture check: Petal tooling pin differs in $pin_file" >&2
-      failed=1
-    fi
-  done
+  sdk_tag="${BASH_REMATCH[1]}"
+  sdk_commit="${BASH_REMATCH[2]}"
+  if ! search_quiet "tag = \"${sdk_tag//./\\.}\"" route/Cargo.toml; then
+    echo "route architecture check: route/Cargo.toml must pin the Petal SDK tag route/Cargo.lock records, $sdk_tag" >&2
+    failed=1
+  fi
+  if ! search_quiet "release-petal\.yml@$sdk_commit\$" .github/workflows/release.yml; then
+    echo "route architecture check: .github/workflows/release.yml must pin the release workflow to $sdk_commit, the commit $sdk_tag names" >&2
+    failed=1
+  fi
 fi
 
 while IFS= read -r route_file; do

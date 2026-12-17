@@ -44,44 +44,35 @@ jobs:
       - name: Run clippy
         run: cargo clippy --manifest-path route/Cargo.toml --locked --all-targets -- -D warnings
 
-      - name: Install component tools
-        run: cargo install wasm-tools --version 1.249.0 --locked
+      # scripts/petal.sh installs the petal CLI of the SDK commit that
+      # route/Cargo.lock pins, and the wasm-tools release it builds with, so
+      # this cache follows the lockfile.
+      - name: Cache Petal tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/bloom-petal
+          key: petal-tools-${{ runner.os }}-${{ hashFiles('route/Cargo.lock') }}
 
-      - name: Read release packaging pins
+      - name: Read release route count
         id: release_pins
         shell: bash
         run: |
           set -euo pipefail
-          tooling_ref="$(sed -n 's/^[[:space:]]*petal-tooling-ref:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' .github/workflows/release.yml)"
           route_count="$(sed -n 's/^[[:space:]]*expected-route-count:[[:space:]]*\([0-9][0-9]*\).*/\1/p' .github/workflows/release.yml)"
-          test -n "$tooling_ref" || { echo "missing petal-tooling-ref in .github/workflows/release.yml" >&2; exit 1; }
           test -n "$route_count" || { echo "missing expected-route-count in .github/workflows/release.yml" >&2; exit 1; }
-          echo "tooling_ref=$tooling_ref" >> "$GITHUB_OUTPUT"
           echo "route_count=$route_count" >> "$GITHUB_OUTPUT"
 
       - name: Build source package
         run: scripts/build.sh
 
-      - name: Check out pinned Petal tooling
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: bloom-directory/petal
-          ref: ${{ steps.release_pins.outputs.tooling_ref }}
-          path: .petal-tooling
-          persist-credentials: false
+      - name: Check generated capabilities
+        run: scripts/petal.sh check
 
       - name: Validate release packaging
         shell: bash
         run: |
           set -euo pipefail
-          cargo build \
-            --locked \
-            --release \
-            --manifest-path .petal-tooling/Cargo.toml \
-            -p bloom-petal-cli
-          cp .petal-tooling/target/release/petal "$RUNNER_TEMP/petal"
-          rm -rf .petal-tooling
-          actual="$("$RUNNER_TEMP/petal" package \
+          actual="$(scripts/petal.sh package \
             --root . \
             --out "$RUNNER_TEMP/hyperliquid-ci.petal.tar.gz" \
             | jq -r '.routes')"
@@ -112,6 +103,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # With no wasm-tools on PATH, scripts/petal.sh installed the release
+          # its CLI builds with beside that CLI, under the SDK commit
+          # route/Cargo.lock pins.
+          sdk_commit="$(grep -A2 '^name = "bloom-petal-sdk"$' route/Cargo.lock | sed -n 's/^source = ".*#\([0-9a-f]\{40\}\)"$/\1/p')"
+          PATH="$HOME/.cache/bloom-petal/$sdk_commit/bin:$PATH"
           new_route='petal/hyperliquid/[network]/agent_sessions/[wallet]/[index]/new.json.wasm'
           action_route='petal/hyperliquid/[network]/agent_sessions/[wallet]/[index]/[session]/cancel.json.wasm'
           wasm-tools component wit "$new_route" | grep -Fq 'import bloom:key/derive@0.1.0;'

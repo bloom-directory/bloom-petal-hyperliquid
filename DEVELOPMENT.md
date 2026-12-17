@@ -32,6 +32,7 @@ older hash-only agent callers cannot satisfy the use-time verification.
 ```sh
 scripts/check-route-architecture.sh
 scripts/build.sh
+scripts/petal.sh check
 cargo run --manifest-path ../bloom/Cargo.toml -p bloom -- petals build .
 ```
 
@@ -80,18 +81,21 @@ guest root index.
 
 ## Releases
 
-Installable archives are built by the tag-triggered release workflow using the
-pinned `bloom-directory/petal` packaging toolchain. CI runs the same packaging
-validation before a tag is created. Release tags use Semantic Versioning with
-a `v` prefix and publish:
+Installable archives are built by the tag-triggered release workflow from
+`bloom-directory/petal`, pinned to the full commit SHA that the SDK tag in
+`route/Cargo.toml` names. It builds and packages with the petal CLI of the SDK
+commit `route/Cargo.lock` pins, the CLI `scripts/petal.sh` runs locally and in
+CI. CI runs the same packaging validation before a tag is created. Release
+tags use Semantic Versioning with a `v` prefix and publish:
 
 - `hyperliquid-vX.Y.Z.petal.tar.gz`
 - `SHA256SUMS`
 - `petal-release.json`
 
 Published assets are immutable. Bloom's built-in catalog pins the release tag,
-source commit, archive name, and package hash. The route crate and canonical
-Petal SDK are locked in `route/Cargo.lock`.
+source commit, archive name, and package hash. `route/Cargo.toml` pins the
+canonical Petal SDK to a release tag, and the route crate and SDK are locked
+in `route/Cargo.lock`.
 
 ## Builder fees
 
