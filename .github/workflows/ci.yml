@@ -103,9 +103,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # With no wasm-tools on PATH, scripts/petal.sh installed the release
-          # its CLI builds with beside that CLI, under the SDK commit
-          # route/Cargo.lock pins.
+          # scripts/petal.sh puts wasm-tools beside the CLI of the SDK commit
+          # route/Cargo.lock pins, unless PATH already has the release it uses.
           sdk_commit="$(grep -A2 '^name = "bloom-petal-sdk"$' route/Cargo.lock | sed -n 's/^source = ".*#\([0-9a-f]\{40\}\)"$/\1/p')"
           PATH="$HOME/.cache/bloom-petal/$sdk_commit/bin:$PATH"
           new_route='petal/hyperliquid/[network]/agent_sessions/[wallet]/[index]/new.json.wasm'
