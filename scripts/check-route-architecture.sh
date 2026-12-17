@@ -6,27 +6,18 @@ cd "$ROOT"
 
 failed=0
 
-if command -v rg >/dev/null 2>&1; then
-  search_lines() { rg -n -- "$@"; }
-  search_quiet() { rg -q -- "$@"; }
-  search_files() { rg -l -- "$@"; }
-else
-  search_lines() {
-    local pattern="$1"
-    shift
-    grep -R -n -E -- "$pattern" "$@"
-  }
-  search_quiet() {
-    local pattern="$1"
-    shift
-    grep -R -q -E -- "$pattern" "$@"
-  }
-  search_files() {
-    local pattern="$1"
-    shift
-    grep -R -l -E -- "$pattern" "$@"
-  }
-fi
+# Search every file `petal build` would read under the given paths: hidden,
+# ignored and symlinked ones included. A match is any output, because find's
+# status also counts the files that did not match.
+search() {
+  local flag="$1" pattern="$2" found
+  shift 2
+  found=$(find -L "$@" -type f -exec grep "$flag" -E -- "$pattern" {} +) || true
+  [[ -n "$found" ]] && printf '%s\n' "$found"
+}
+search_lines() { search -Hn "$@"; }
+search_files() { search -l "$@"; }
+search_quiet() { search -l "$@" >/dev/null; }
 
 if search_lines \
   'crate::(read|write)[[:space:]]*\(|(pub[[:space:]]+)?fn[[:space:]]+(read|write|session_read|session_write|exchange_read|exchange_write|read_request|validate_write_file_action)[[:space:]]*\(' \
@@ -51,17 +42,32 @@ if [[ -e sdk/Cargo.toml || -e xtask/Cargo.toml ]]; then
   failed=1
 fi
 
-petal_rev="$(sed -n 's/^PETAL_REV="\([0-9a-f]\{40\}\)"$/\1/p' scripts/build.sh)"
-if [[ -z "$petal_rev" ]]; then
-  echo "route architecture check: scripts/build.sh must pin a full Petal commit" >&2
+# route/Cargo.toml pins the SDK to a release tag, route/Cargo.lock records the
+# commit that tag names, and release.yml calls the release workflow at that
+# commit, which takes the CLI from the lockfile, so it needs no tooling ref.
+sdk_source="$(awk '
+  /^\[\[package\]\]/ { sdk = 0 }
+  $0 == "name = \"bloom-petal-sdk\"" { sdk = 1 }
+  sdk && /^source = / { sub(/^source = "/, ""); sub(/"$/, ""); print; exit }
+' route/Cargo.lock)"
+if [[ ! "$sdk_source" =~ ^git\+https://github\.com/bloom-directory/petal\?tag=(v[0-9]+\.[0-9]+\.[0-9]+)#([0-9a-f]{40})$ ]]; then
+  echo "route architecture check: route/Cargo.lock must pin the Petal SDK to a release tag" >&2
   failed=1
 else
-  for pin_file in route/Cargo.toml petal-build.toml .github/workflows/release.yml; do
-    if ! search_quiet "$petal_rev" "$pin_file"; then
-      echo "route architecture check: Petal tooling pin differs in $pin_file" >&2
-      failed=1
-    fi
-  done
+  sdk_tag="${BASH_REMATCH[1]}"
+  sdk_commit="${BASH_REMATCH[2]}"
+  if ! search_quiet "tag = \"${sdk_tag//./\\.}\"" route/Cargo.toml; then
+    echo "route architecture check: route/Cargo.toml must pin the Petal SDK tag route/Cargo.lock records, $sdk_tag" >&2
+    failed=1
+  fi
+  if ! search_quiet "^[[:space:]]*uses:[[:space:]]*bloom-directory/petal/\.github/workflows/release-petal\.yml@$sdk_commit\$" .github/workflows/release.yml; then
+    echo "route architecture check: .github/workflows/release.yml must call the release workflow at $sdk_commit, the commit route/Cargo.lock records for $sdk_tag" >&2
+    failed=1
+  fi
+  if search_quiet 'petal-tooling-ref' .github/workflows/release.yml; then
+    echo "route architecture check: .github/workflows/release.yml must not set petal-tooling-ref; the release workflow takes the CLI from route/Cargo.lock" >&2
+    failed=1
+  fi
 fi
 
 while IFS= read -r route_file; do
@@ -71,8 +77,10 @@ while IFS= read -r route_file; do
   fi
 done < <(search_files 'petal::write_spec' route/files)
 
-if search_files 'secret_key|load_secret_bytes|load_secret_json|"secrets"' route/files >/dev/null; then
-  echo "route architecture check: route files must not reference secret-namespace accessors" >&2
+# The `creds` key and every key under `creds/` are in the secret namespace
+# too, whichever store call reads them.
+if search_files 'store_get_secret|secret_key|load_secret_bytes|load_secret_json|"secrets"|"creds[/"]' route/files >/dev/null; then
+  echo "route architecture check: route files must not reference secret-namespace accessors or creds keys" >&2
   failed=1
 fi
 

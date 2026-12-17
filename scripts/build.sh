@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PETAL_REV="2beed2ff344ce2b0c112e07096027e1ae0404007"
 
 # A release build embeds this release's default builder address. The release
 # workflow passes it as the generic PETAL_COMPILE_TIME_SECRET; re-export it
@@ -36,15 +35,7 @@ unset PETAL_COMPILE_TIME_SECRET
 # chance to regenerate them.
 rm -rf -- "$ROOT/artifacts"
 
-if [[ -n "${PETAL_BIN:-}" ]]; then
-  "$PETAL_BIN" build --root "$ROOT"
-else
-  tool_root="$ROOT/target/petal-tool"
-  cargo install \
-    --git https://github.com/bloom-directory/petal \
-    --rev "$PETAL_REV" \
-    --locked \
-    --root "$tool_root" \
-    bloom-petal-cli
-  "$tool_root/bin/petal" build --root "$ROOT"
-fi
+# Build every route component into petal/hyperliquid/. The release workflow
+# runs this with PETAL_BIN set to the CLI it built; elsewhere scripts/petal.sh
+# runs the CLI of this Petal's SDK release.
+exec "$ROOT/scripts/petal.sh" build

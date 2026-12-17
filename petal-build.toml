@@ -7,8 +7,3 @@ output = "petal/hyperliquid"
 package = "bloom-hyperliquid-petal-route"
 path = "route"
 alias = "hl_route"
-
-[sdk]
-package = "bloom-petal-sdk"
-git = "https://github.com/bloom-directory/petal"
-rev = "2beed2ff344ce2b0c112e07096027e1ae0404007"
